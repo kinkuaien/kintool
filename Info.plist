@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>kintool</string>
+	<key>CFBundleExecutable</key>
+	<string>kintool</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon.icns</string>
+	<key>CFBundleIdentifier</key>
+	<string>local.kinkuaienkin.mactoolkit</string>
+	<key>CFBundleName</key>
+	<string>kintool</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.9.27</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>local.kinkuaienkin.mactoolkit.action</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>kintool-action</string>
+			</array>
+		</dict>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>47</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>kintool 在你主动操作时控制系统外观、音乐播放和 Finder 废纸篓，或读取 Finder 当前选中的 PDF。</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>kintool 使用蓝牙查看并连接你已配对的耳机。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>kintool 在你选择开始录音时使用麦克风，并在本机保存 M4A 文件。</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>kintool 录制你在系统选择器中选定的屏幕或窗口。</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>你选择含系统音频的录屏时，kintool 会把系统音频保存到视频中。</string>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>kintool · 复制绝对路径</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>applyFileService</string>
+			<key>NSPortName</key>
+			<string>kintool</string>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+			<key>NSUserData</key>
+			<string>copy</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>kintool · 新建纯文本</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>applyFileService</string>
+			<key>NSPortName</key>
+			<string>kintool</string>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+			<key>NSUserData</key>
+			<string>text</string>
+		</dict>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>kintool · 在终端打开</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>applyFileService</string>
+			<key>NSPortName</key>
+			<string>kintool</string>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.item</string>
+			</array>
+			<key>NSUserData</key>
+			<string>terminal</string>
+		</dict>
+	</array>
+</dict>
+</plist>

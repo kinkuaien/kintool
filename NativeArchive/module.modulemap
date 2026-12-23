@@ -1,0 +1,5 @@
+module NativeArchive [system] {
+    header "NativeArchive.h"
+    link "archive"
+    export *
+}
