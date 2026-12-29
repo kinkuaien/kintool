@@ -2,7 +2,7 @@ import AppKit
 import Darwin
 
 final class ArchiveExtraction: NSObject {
-    private var isExtracting = false
+    private(set) var isExtracting = false
 
     @MainActor func chooseDestination(for archive: URL) {
         guard !isExtracting else { return }

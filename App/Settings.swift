@@ -5,6 +5,7 @@ import FinderSync
 import ServiceManagement
 import SwiftUI
 import Combine
+import UniformTypeIdentifiers
 
 @MainActor
 final class SettingsController: NSWindowController, NSWindowDelegate {
@@ -42,8 +43,9 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
         model.controller = self
         window.delegate = self
         window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
-        window.setContentSize(NSSize(width: 760, height: 580))
+        window.setContentSize(NSSize(width: 800, height: 620))
         window.center()
+        window.setFrameAutosaveName("kintool.Settings")
     }
 
     @available(*, unavailable)
@@ -61,8 +63,13 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
         window?.makeKeyAndOrderFront(nil)
         guard refreshTimer == nil else { return }
         let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.model.refresh() }
+            MainActor.assumeIsolated {
+                guard let self, self.window?.occlusionState.contains(.visible) == true,
+                      self.window?.isMiniaturized == false else { return }
+                self.model.refresh()
+            }
         }
+        timer.tolerance = 0.2
         refreshTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -137,20 +144,33 @@ final class SettingsController: NSWindowController, NSWindowDelegate {
 @MainActor
 final class SettingsModel: ObservableObject {
     private weak var toolkit: Toolkit?
+    private var visiblePage: SettingsView.Page = .home
+
+    func willShow(_ page: SettingsView.Page) {
+        visiblePage = page
+        refresh()
+    }
+
     weak var controller: SettingsController?
     let openTopic = PassthroughSubject<SettingsTopic, Never>()
 
-    func captureFromHome(ocr: Bool) {
-        guard !state.captureActive else { return }
-        guard CGPreflightScreenCaptureAccess() else {
+    private func prepareCapture(_ action: @escaping @MainActor (Toolkit) -> Void) {
+        guard let toolkit, !toolkit.captureActive, !toolkit.videoPhase.isSelecting else { return }
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             openPermission("Privacy_ScreenCapture")
             return
         }
+        if UserDefaults.standard.object(forKey: "Screenshot.hideSettings") as? Bool == false {
+            action(toolkit)
+            refresh()
+            return
+        }
         controller?.close()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-            if ocr { self?.captureOCR() } else { self?.captureRegion() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak toolkit] in
+            if let toolkit { action(toolkit) }
         }
     }
+
     @Published private(set) var state = State()
     @Published private(set) var loginError = ""
 
@@ -194,6 +214,12 @@ final class SettingsModel: ObservableObject {
         var clipRecording = false
         var clipPaused = false
         var clipCanRecord = true
+        var clipImages = true
+        var clipExclusions: [String: String] = [:]
+        var clipCount = 0
+        var clipOrdinary = 0
+        var clipBytes = 0
+        var clipMessage: String?
         var shelfHotkey = false
         var shelfHotkeyLabel = ""
         var shelfHotkeyError = ""
@@ -239,8 +265,11 @@ final class SettingsModel: ObservableObject {
         var memory: MemorySnapshot?
         var memoryWarning = true
         var memoryLimit = 85
-        var showSystemStatus = true
+        var menuTelemetry = MenuTelemetry.both
+        var sampleInterval = SampleInterval.normal
+        var history = TelemetryHistory()
         var captureShortcuts: [CaptureShortcut: CaptureShortcutState] = [:]
+        var mediaFolders: [MediaDestination: URL] = [:]
         var captureActive = false
         var hasScreenshotRegion = false
         var windowCapturePending = false
@@ -259,14 +288,21 @@ final class SettingsModel: ObservableObject {
 
     func refresh() {
         guard let toolkit else { return }
-        let login = SMAppService.mainApp.status
+        // System and device queries can involve XPC. Read them only where displayed.
+        let login = visiblePage == .general ? SMAppService.mainApp.status : state.login
+        let permissions = visiblePage == .permissions
+        let showsSwitches = visiblePage == .switches
         let switches = toolkit.systemTools.quickSwitches
         let battery = toolkit.systemTools.power
+        let mic = showsSwitches ? switches.microphoneStatus : (available: state.microphoneAvailable, muted: state.microphoneMuted)
         let actual = State(
             login: login, shortcut: toolkit.shortcuts.binding,
             shortcutEnabled: toolkit.shortcuts.enabled, shortcutError: toolkit.shortcuts.errorMessage,
-            accessibility: AXIsProcessTrusted(), pasteAccess: CGPreflightPostEventAccess(), inputMonitoring: CGPreflightListenEventAccess(),
-            screenRecording: CGPreflightScreenCaptureAccess(), finderEnabled: FIFinderSyncController.isExtensionEnabled,
+            accessibility: permissions || showsSwitches ? AXIsProcessTrusted() : state.accessibility,
+            pasteAccess: permissions ? CGPreflightPostEventAccess() : state.pasteAccess,
+            inputMonitoring: permissions ? CGPreflightListenEventAccess() : state.inputMonitoring,
+            screenRecording: permissions ? CGPreflightScreenCaptureAccess() : state.screenRecording,
+            finderEnabled: permissions || visiblePage == .finder ? FIFinderSyncController.isExtensionEnabled : state.finderEnabled,
             pdfPreviewEnabled: toolkit.pdfPreviewEnabled, pdfShortcut: toolkit.pdfShortcut.binding,
             pdfShortcutEnabled: toolkit.pdfShortcut.enabled, pdfShortcutError: toolkit.pdfShortcut.errorMessage,
             finderMenu: toolkit.finderMenuPreferences, favoriteFinderDestinations: toolkit.favoriteFinderDestinations,
@@ -276,6 +312,12 @@ final class SettingsModel: ObservableObject {
             plainTextShortcut: CaptureShortcutState(toolkit.plainTextShortcut),
             clipRecording: toolkit.clipboardArchives.recording,
             clipPaused: toolkit.clipboardArchives.recordingPaused, clipCanRecord: toolkit.clipboardArchives.canRecord,
+            clipImages: toolkit.clipboardArchives.includeImages,
+            clipExclusions: toolkit.clipboardArchives.excludedApps,
+            clipCount: toolkit.clipboardArchives.entryCount,
+            clipOrdinary: toolkit.clipboardArchives.ordinaryCount,
+            clipBytes: toolkit.clipboardArchives.historyBytes,
+            clipMessage: toolkit.clipboardArchives.recordingMessage,
             shelfHotkey: toolkit.shelfShortcut.enabled, shelfHotkeyLabel: toolkit.shelfShortcut.binding.label,
             shelfHotkeyError: toolkit.shelfShortcut.errorMessage, shelfNearDock: toolkit.workflows.shelfNearDock,
             shelfDragTrigger: toolkit.workflows.shelfDragTrigger, shelfGesture: toolkit.workflows.gestureEnabled, shelfButton: toolkit.workflows.gestureButton,
@@ -288,10 +330,11 @@ final class SettingsModel: ObservableObject {
             dimmingDisplayMode: toolkit.systemTools.dimmingDisplayMode, inputLocked: toolkit.systemTools.inputLocked,
             inputRules: toolkit.systemTools.inputRules,
             systemAwake: switches.systemAwake, displayAwake: switches.displayAwake,
-            darkMode: switches.darkMode, dockHidden: switches.dockHidden,
-            microphoneAvailable: switches.microphoneAvailable, microphoneMuted: switches.microphoneMuted,
-            windowsHidden: switches.windowsHidden, focusStatus: FocusStatus.read(),
-            lid: LidSleepStatus.read(), keyboardLocked: switches.keyboardLocked,
+            darkMode: showsSwitches ? switches.darkMode : state.darkMode,
+            dockHidden: showsSwitches ? switches.dockHidden : state.dockHidden,
+            microphoneAvailable: mic.available, microphoneMuted: mic.muted,
+            windowsHidden: switches.windowsHidden, focusStatus: showsSwitches ? FocusStatus.read() : state.focusStatus,
+            lid: showsSwitches ? LidSleepStatus.read() : state.lid, keyboardLocked: switches.keyboardLocked,
             battery: battery.telemetry, batteryMenuStyle: battery.menuStyle, batteryColorful: battery.colorful,
             batteryTemperatureLimit: battery.maximumTemperature, batteryLowLimit: battery.lowLimit,
             batteryLowWarning: battery.lowWarning, batteryShortcut: battery.chargeShortcutName,
@@ -299,12 +342,16 @@ final class SettingsModel: ObservableObject {
             temperatureWarning: battery.temperatureWarningEnabled,
             thermal: battery.thermal, chip: battery.chip, thermalWarning: battery.thermalWarning,
             memory: battery.memory, memoryWarning: battery.memoryWarning,
-            memoryLimit: battery.memoryLimit, showSystemStatus: battery.showSystemStatus,
+            memoryLimit: battery.memoryLimit, menuTelemetry: battery.menuTelemetry,
+            sampleInterval: battery.sampleInterval, history: visiblePage == .battery ? battery.history : state.history,
             captureShortcuts: toolkit.captureShortcuts.mapValues(CaptureShortcutState.init),
+            mediaFolders: Dictionary(uniqueKeysWithValues: MediaDestination.allCases.compactMap { kind in
+                kind.customFolder().map { (kind, $0) }
+            }),
             captureActive: toolkit.captureActive || toolkit.videoPhase.isSelecting,
             hasScreenshotRegion: toolkit.lastScreenshotRegion != nil, windowCapturePending: toolkit.windowCaptureDelay != nil,
             scrollingScreenshot: toolkit.scrollingScreenshot.state,
-            microphonePermission: AudioRecording.microphoneAllowed,
+            microphonePermission: permissions ? AudioRecording.microphoneAllowed : state.microphonePermission,
             audioPhase: toolkit.audio.phase, audioDuration: toolkit.audio.duration,
             audioMessage: toolkit.audio.message, videoPhase: toolkit.videoPhase,
             videoMessage: toolkit.videoMessage, openPins: toolkit.pins.hasOpenPins,
@@ -394,6 +441,14 @@ final class SettingsModel: ObservableObject {
     func addFinderFolder(watched: Bool) { toolkit?.addFinderFolder(watched: watched); refresh() }
     func removeFinderFolder(_ path: String, watched: Bool) { toolkit?.removeFinderFolder(path, watched: watched); refresh() }
 
+    func setFinderOption(_ option: WritableKeyPath<FinderMenuPreferences, Bool>, _ enabled: Bool) {
+        guard let toolkit else { return }
+        var preferences = toolkit.finderMenuPreferences
+        preferences[keyPath: option] = enabled
+        toolkit.saveFinderMenuPreferences(preferences)
+        refresh()
+    }
+
     func setFinderCommand(_ command: FinderCommand, enabled: Bool) {
         guard let toolkit else { return }
         var preferences = toolkit.finderMenuPreferences
@@ -420,6 +475,30 @@ final class SettingsModel: ObservableObject {
     func retryWheel() { toolkit?.checkScrollPermission(); refresh() }
     func toggleIcons() { toolkit?.toggleIcons(); refresh() }
     func openMenuBarSettings() { toolkit?.openMenuBarSettings() }
+    func recordImages(_ enabled: Bool) { toolkit?.clipboardArchives.setIncludeImages(enabled); refresh() }
+    func clearOrdinaryClips() { toolkit?.clipboardArchives.clearOrdinary(); refresh() }
+    func clearAllClips() { toolkit?.clipboardArchives.clearHistory(); refresh() }
+
+    func excludeClipboardApps() {
+        let panel = NSOpenPanel()
+        panel.title = "选择不记录剪贴板的应用"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.prompt = "排除"
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            guard let id = Bundle(url: url)?.bundleIdentifier else { continue }
+            toolkit?.clipboardArchives.setExcludedApp(id, name: url.deletingPathExtension().lastPathComponent)
+        }
+        refresh()
+    }
+
+    func allowClipboard(_ identifier: String) {
+        toolkit?.clipboardArchives.setExcludedApp(identifier, name: nil)
+        refresh()
+    }
+
     func recordClipboard(_ enabled: Bool) { toolkit?.clipboardArchives.setRecording(enabled); refresh() }
     func pauseClipboard(_ paused: Bool) { toolkit?.clipboardArchives.setPaused(paused); refresh() }
     func shelfHotkey(_ enabled: Bool) { toolkit?.shelfShortcut.setEnabled(enabled); refresh() }
@@ -486,11 +565,43 @@ final class SettingsModel: ObservableObject {
     func warnThermal(_ enabled: Bool) { batteryTools?.thermalWarning = enabled; refresh() }
     func warnMemory(_ enabled: Bool) { batteryTools?.memoryWarning = enabled; refresh() }
     func memoryLimit(_ percent: Int) { batteryTools?.memoryLimit = percent; refresh() }
-    func showSystemStatus(_ enabled: Bool) { batteryTools?.showSystemStatus = enabled; refresh() }
+    func menuTelemetry(_ mode: MenuTelemetry) { batteryTools?.menuTelemetry = mode; refresh() }
+    func sampleInterval(_ interval: SampleInterval) { batteryTools?.sampleInterval = interval; refresh() }
+
+    func chooseMediaFolder(_ kind: MediaDestination) {
+        let panel = NSOpenPanel()
+        panel.title = "选择" + kind.title + "保存位置"
+        panel.prompt = "选择文件夹"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.directoryURL = kind.customFolder() ?? kind.defaultDirectory
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try kind.choose(url) }
+        catch { toolkit?.showMessage("无法设置保存位置", error.localizedDescription) }
+        refresh()
+    }
+
+    func resetMediaFolder(_ kind: MediaDestination) {
+        try? kind.choose(nil)
+        refresh()
+    }
+
+    func showMediaFolder(_ kind: MediaDestination) {
+        do {
+            let folder = try kind.directory()
+            if !NSWorkspace.shared.open(folder) { throw CocoaError(.fileReadUnknown) }
+        } catch { toolkit?.showMessage("无法打开保存位置", error.localizedDescription) }
+    }
 
     func beginVideo(_ systemAudio: Bool, region: Bool = false) {
-        toolkit?.startVideo(systemAudio: systemAudio, region: region)
-        refresh()
+        if region {
+            prepareCapture { $0.startVideo(systemAudio: systemAudio, region: true) }
+        } else {
+            // The system picker supports capture without a blanket screen grant.
+            toolkit?.startVideo(systemAudio: systemAudio)
+            refresh()
+        }
     }
     func stopVideo() { toolkit?.stopVideo(); refresh() }
     func showVideos() { toolkit?.revealVideo(); refresh() }
@@ -510,17 +621,16 @@ final class SettingsModel: ObservableObject {
         }
     }
 
-    func beginScrollingScreenshot() { toolkit?.beginScrollingScreenshot(); refresh() }
+    func beginScrollingScreenshot() { prepareCapture { $0.beginScrollingScreenshot() } }
     func previewScrollingScreenshot() { toolkit?.previewScrollingScreenshot(); refresh() }
     func cancelScrollingScreenshot() { toolkit?.cancelScrollingScreenshot(); refresh() }
 
-    func captureFixedRegion(toDesktop: Bool = false) {
-        toolkit?.startScreenshot(mode: "fixed-region", destination: toDesktop ? "file" : "clipboard")
-        refresh()
+    func captureFixedRegion(toFile: Bool = false) {
+        prepareCapture { $0.startScreenshot(mode: "fixed-region", destination: toFile ? "file" : "clipboard") }
     }
 
-    func capturePointedWindow(toDesktop: Bool = false) {
-        toolkit?.captureWindowUnderCursor(destination: toDesktop ? "file" : "clipboard", afterDelay: true)
+    func capturePointedWindow(toFile: Bool = false) {
+        toolkit?.captureWindowUnderCursor(destination: toFile ? "file" : "clipboard", afterDelay: true)
         refresh()
     }
 
@@ -530,23 +640,23 @@ final class SettingsModel: ObservableObject {
         refresh()
     }
 
-    func captureRegion() { toolkit?.startScreenshot(mode: "region", destination: "clipboard"); refresh() }
-    func captureLastRegion(toDesktop: Bool = false) {
-        toolkit?.startScreenshot(mode: "last-region", destination: toDesktop ? "file" : "clipboard")
-        refresh()
+    func captureRegion() { prepareCapture { $0.startScreenshot(mode: "region", destination: "clipboard") } }
+    func saveRegion() { prepareCapture { $0.startScreenshot(mode: "region", destination: "file") } }
+    func captureLastRegion(toFile: Bool = false) {
+        prepareCapture { $0.startScreenshot(mode: "last-region", destination: toFile ? "file" : "clipboard") }
     }
 
-    func captureAnnotation() { toolkit?.screenshotAnnotate(); refresh() }
+    func captureAnnotation() { prepareCapture { $0.screenshotAnnotate() } }
     func imageAnnotation() { toolkit?.chooseImageForAnnotation() }
     func clipboardAnnotation() { toolkit?.clipboardAnnotate() }
-    func captureOCR() { toolkit?.screenshotOCR(); refresh() }
+    func captureOCR() { prepareCapture { $0.screenshotOCR() } }
     func imageOCR() { toolkit?.chooseImageForOCR() }
     func clipboardOCR() { toolkit?.clipboardOCR() }
-    func capturePin() { toolkit?.screenshotPin(); refresh() }
+    func capturePin() { prepareCapture { $0.screenshotPin() } }
     func clipboardPin() { toolkit?.clipboardPin(); refresh() }
     func togglePins() { toolkit?.togglePinnedImages(); refresh() }
     func showPinLibrary() { toolkit?.showPinLibrary(); refresh() }
-    func delayedScreenshot() { toolkit?.startScreenshot(mode: "delay", destination: "file"); refresh() }
+    func delayedScreenshot() { prepareCapture { $0.startScreenshot(mode: "delay", destination: "file") } }
 
     func manageFinder() { FIFinderSyncController.showExtensionManagementInterface() }
 }

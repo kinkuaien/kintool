@@ -263,6 +263,7 @@ final class WorkflowTools: NSObject, NSTableViewDataSource, NSTableViewDelegate 
             self.finishDragPreview()
             self.shelf?.orderOut(nil)
         }
+        timer.tolerance = 0.025
         dragPreviewTimer = timer
         RunLoop.main.add(timer, forMode: .common)
     }

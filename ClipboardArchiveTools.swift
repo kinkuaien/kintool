@@ -6,13 +6,23 @@ final class ClipboardArchiveTools: NSObject {
     private let historyFile = ClipboardHistory.dataDirectory.appendingPathComponent("Clipboard.plist")
     private let recordingKey = "ClipboardHistory.recordingEnabled"
     private var model = ClipboardHistory()
+    private lazy var persistence = ClipboardPersistence(file: historyFile)
+    private var policy = ClipboardRecordingPolicy()
+    private let excludedKey = "ClipboardHistory.excludedApplications"
+    private let imagesKey = "ClipboardHistory.includeImages"
+    private(set) var excludedApps: [String: String] = [:]
+    private(set) var includeImages = true
+    var entryCount: Int { model.entries.count }
+    var ordinaryCount: Int { model.ordinaryCount }
+    var historyBytes: Int { model.entries.reduce(0) { $0 + $1.byteCount } }
+    var recordingMessage: String? { historyError }
     private var historyError: String?
     private var historyUnreadable = false
     private var isCollecting = false
     private var timer: Timer?
     private var lastChange = 0
     private var isPaused = false
-    private var isCompressing = false
+    private(set) var isCompressing = false
     private var historyPanel: ClipboardPanel?
     private lazy var plainTextBoard = PlainTextPasteboard(.general)
     private var clipboardRestore: DispatchWorkItem?
@@ -22,7 +32,11 @@ final class ClipboardArchiveTools: NSObject {
         if historyPanel == nil {
             historyPanel = ClipboardPanel { [weak self] id, action, target in
                 guard let self, let entry = self.model.entry(id) else { return }
-                if action == .plainText {
+                if action == .pin {
+                    self.togglePin(id)
+                } else if action == .remove {
+                    self.deleteHistoryItem(id)
+                } else if action == .plainText {
                     self.usePlainText(from: entry, target: target)
                 } else if let target, CGPreflightPostEventAccess() {
                     self.paste(entry, into: target, fromStack: false, copyIfFocusChanged: true)
@@ -31,7 +45,8 @@ final class ClipboardArchiveTools: NSObject {
                 }
             }
         }
-        historyPanel?.present(model.entries, target: pasteTarget)
+        if recording { pollClipboard() }
+        historyPanel?.present(model.displayEntries, target: pasteTarget)
     }
 
     deinit {
@@ -39,6 +54,9 @@ final class ClipboardArchiveTools: NSObject {
     }
 
     func restoreHistory() {
+        excludedApps = UserDefaults.standard.dictionary(forKey: excludedKey) as? [String: String] ?? [:]
+        policy.excludedIDs = Set(excludedApps.keys)
+        includeImages = UserDefaults.standard.object(forKey: imagesKey) as? Bool ?? true
         do {
             model = try ClipboardHistory.load(from: historyFile)
             if UserDefaults.standard.bool(forKey: recordingKey) { startRecording() }
@@ -51,13 +69,20 @@ final class ClipboardArchiveTools: NSObject {
     func populate(_ menu: NSMenu) {
         let history = NSMenu(title: "剪贴板历史")
         history.autoenablesItems = false
+        history.delegate = self
         add(history.title, nil, to: menu).submenu = history
+    }
+
+    fileprivate func buildHistory(_ history: NSMenu) {
+        history.removeAllItems()
+        if recording { pollClipboard() }
         add("打开剪贴板历史…", #selector(openHistoryPanel), to: history)
         let enable = add("记录剪贴板历史并保存到本机", #selector(toggleHistory), to: history)
         enable.state = timer == nil ? .off : .on
         enable.isEnabled = !historyUnreadable
         add(isPaused ? "继续记录" : "暂停本次记录", #selector(togglePause), to: history)
             .isEnabled = timer != nil
+        add("清理普通记录…", #selector(clearOrdinary), to: history).isEnabled = ordinaryCount > 0
         add("清空全部历史、分组与队列…", #selector(clearHistory), to: history)
             .isEnabled = !model.entries.isEmpty || historyError != nil
         if let historyError {
@@ -78,6 +103,12 @@ final class ClipboardArchiveTools: NSObject {
             }
         }
 
+        let pinned = model.entries.filter(\.isPinned)
+        if !pinned.isEmpty {
+            history.addItem(.separator())
+            for entry in pinned { addEntry(entry, to: history) }
+            history.addItem(.separator())
+        }
         let groups = Dictionary(grouping: model.entries.compactMap { entry in
             entry.group.map { (name: $0, entry: entry) }
         }, by: \.name)
@@ -87,7 +118,7 @@ final class ClipboardArchiveTools: NSObject {
             add("分组 · " + group, nil, to: history).submenu = section
             for item in groups[group] ?? [] { addEntry(item.entry, to: section) }
         }
-        let recent = model.entries.filter { $0.group == nil }
+        let recent = model.entries.filter { $0.group == nil && !$0.isPinned }
         if !recent.isEmpty {
             history.addItem(.separator())
             for entry in recent { addEntry(entry, to: history) }
@@ -152,7 +183,7 @@ final class ClipboardArchiveTools: NSObject {
     private func addEntry(_ entry: ClipboardHistory.Entry, to history: NSMenu) {
         let actions = NSMenu(title: entry.title)
         actions.autoenablesItems = false
-        let row = add(entry.title, nil, to: history)
+        let row = add((entry.isPinned ? "置顶 · " : "") + entry.title, nil, to: history)
         row.submenu = actions
         row.image = entry.image
 
@@ -160,6 +191,7 @@ final class ClipboardArchiveTools: NSObject {
             ("复制", #selector(copyEntry(_:)), true),
             ("粘贴到当前应用", #selector(pasteEntry(_:)), true),
             ("加入粘贴队列", #selector(enqueue(_:)), model.stack.count < ClipboardHistory.maxStack),
+            (entry.isPinned ? "取消置顶" : "置顶", #selector(pinEntry(_:)), true),
             ("编辑分组…", #selector(editGroup(_:)), true),
             ("移除此项", #selector(removeEntry(_:)), true),
         ]
@@ -171,10 +203,12 @@ final class ClipboardArchiveTools: NSObject {
     }
 
     func stop() {
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didActivateApplicationNotification, object: nil)
         timer?.invalidate()
         timer = nil
         isPaused = false
         isCollecting = false
+        persistence.flush()
     }
 
     @discardableResult
@@ -186,12 +220,39 @@ final class ClipboardArchiveTools: NSObject {
     }
 
     private func startRecording() {
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(activated(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        _ = policy.activated(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
         lastChange = NSPasteboard.general.changeCount
         let poller = Timer(timeInterval: 0.75, repeats: true) { [weak self] _ in
             self?.pollClipboard()
         }
+        poller.tolerance = 0.1
         timer = poller
         RunLoop.main.add(poller, forMode: .common)
+    }
+
+    @objc private func activated(_ notification: Notification) {
+        guard !policy.excludedIDs.isEmpty else { return }
+        let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        if policy.activated(app?.bundleIdentifier) {
+            lastChange = NSPasteboard.general.changeCount
+        }
+    }
+
+    func setIncludeImages(_ enabled: Bool) {
+        includeImages = enabled
+        UserDefaults.standard.set(enabled, forKey: imagesKey)
+        if recording { lastChange = NSPasteboard.general.changeCount }
+    }
+
+    func setExcludedApp(_ identifier: String, name: String?) {
+        guard !identifier.isEmpty else { return }
+        excludedApps[identifier] = name
+        UserDefaults.standard.set(excludedApps, forKey: excludedKey)
+        policy.excludedIDs = Set(excludedApps.keys)
+        _ = policy.activated(NSWorkspace.shared.frontmostApplication?.bundleIdentifier)
+        if recording { lastChange = NSPasteboard.general.changeCount }
     }
 
     var recording: Bool { timer != nil }
@@ -218,12 +279,26 @@ final class ClipboardArchiveTools: NSObject {
         guard recording, paused != isPaused else { return }
         lastChange = NSPasteboard.general.changeCount
         isPaused = paused
+        timer?.fireDate = paused ? .distantFuture : Date().addingTimeInterval(0.75)
     }
 
-    @objc private func clearHistory() {
+    @objc func clearOrdinary() {
+        guard model.ordinaryCount > 0 else { return }
+        let alert = NSAlert()
+        alert.messageText = "清理普通剪贴板记录？"
+        alert.informativeText = "保留置顶、已分组和队列中的记录。不会更改系统剪贴板。"
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "清理")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        var updated = model
+        updated.removeOrdinary()
+        if save(updated) { lastChange = NSPasteboard.general.changeCount }
+    }
+
+    @objc func clearHistory() {
         let alert = NSAlert()
         alert.messageText = "清空 kintool 已保存的剪贴板历史？"
-        alert.informativeText = "同时清除分组与粘贴队列。"
+        alert.informativeText = "同时清除置顶记录、分组与粘贴队列。此操作无法撤销。"
         alert.addButton(withTitle: "取消")
         alert.addButton(withTitle: "清空")
         NSApp.activate(ignoringOtherApps: true)
@@ -231,35 +306,50 @@ final class ClipboardArchiveTools: NSObject {
         lastChange = NSPasteboard.general.changeCount
     }
 
+    private func apply(_ updated: ClipboardHistory) {
+        model = updated
+        MainActor.assumeIsolated {
+            if historyPanel?.window?.isVisible == true { historyPanel?.update(updated.displayEntries) }
+        }
+        historyError = nil
+        historyUnreadable = false
+    }
+
+    private func recordFailure() {
+        historyError = "无法保存历史，记录已停止。请检查可用空间和文件权限。"
+        stop()
+        UserDefaults.standard.set(false, forKey: recordingKey)
+    }
+
     @discardableResult
     private func save(_ updated: ClipboardHistory) -> Bool {
         do {
-            try updated.save(to: historyFile)
-            model = updated
-            MainActor.assumeIsolated {
-                if historyPanel?.window?.isVisible == true { historyPanel?.update(updated.entries) }
-            }
-            historyError = nil
-            historyUnreadable = false
+            try persistence.saveNow(updated)
+            apply(updated)
             return true
         } catch {
-            historyError = "无法保存历史，记录已停止。"
-            stop()
-            UserDefaults.standard.set(false, forKey: recordingKey)
+            recordFailure()
             return false
         }
     }
 
     private func pollClipboard() {
-        guard !isPaused else { return }
+        guard recording, !isPaused else { return }
         let board = NSPasteboard.general
         let change = board.changeCount
         guard change != lastChange else { return }
         lastChange = change
-        guard let entry = ClipboardHistory.Entry(board: board) else { return }
-
+        guard !policy.lastExcluded,
+              !policy.isExcluded(NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+              let entry = ClipboardHistory.Entry(board: board, includeImages: includeImages,
+                                                 excludedApps: policy.excludedIDs) else { return }
         var updated = model
-        if updated.record(entry, collecting: isCollecting) { save(updated) }
+        if updated.record(entry, collecting: isCollecting) {
+            apply(updated)
+            persistence.stage(updated) { [weak self] in self?.recordFailure() }
+        } else if model.entries.first?.representations != entry.representations {
+            historyError = "历史空间不足。请移除部分记录，或取消置顶、分组或入队。"
+        }
     }
 
     private func selectedEntry(_ sender: NSMenuItem) -> ClipboardHistory.Entry? {
@@ -368,10 +458,23 @@ final class ClipboardArchiveTools: NSObject {
         save(updated)
     }
 
-    @objc private func removeEntry(_ sender: NSMenuItem) {
-        guard let entry = selectedEntry(sender) else { return }
+    @objc private func pinEntry(_ sender: NSMenuItem) {
+        if let entry = selectedEntry(sender) { togglePin(entry.id) }
+    }
+
+    private func togglePin(_ id: UUID) {
         var updated = model
-        updated.remove(entry.id)
+        updated.togglePin(id)
+        save(updated)
+    }
+
+    @objc private func removeEntry(_ sender: NSMenuItem) {
+        if let entry = selectedEntry(sender) { deleteHistoryItem(entry.id) }
+    }
+
+    private func deleteHistoryItem(_ id: UUID) {
+        var updated = model
+        updated.remove(id)
         save(updated)
     }
 
@@ -720,4 +823,9 @@ final class ClipboardArchiveTools: NSObject {
         alert.alertStyle = style
         alert.runModal()
     }
+}
+
+
+extension ClipboardArchiveTools: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) { buildHistory(menu) }
 }

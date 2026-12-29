@@ -22,6 +22,13 @@ if arguments.count == 3, arguments[1] == "--ocr-file" {
     precondition(SettingsTopic.search("录屏 快捷键").first?.title == "截图与录屏快捷键")
     precondition(SettingsTopic.search("纯文本 粘贴").first?.title == "剪贴板历史")
     precondition(SettingsTopic.search("内存 占用").first?.title == "状态与充电设置")
+    precondition(SettingsTopic.search("  ").isEmpty)
+    for (query, first) in [("文件夹大小", "访达扩展"), ("右键大小", "访达扩展"),
+                            ("录屏保存位置", "保存位置"), ("截图快捷键", "截图与录屏快捷键"),
+                            ("内存占用", "状态与充电设置"), ("ＷＩＮ 键位映射", "Windows 键盘修饰键"),
+                            ("ｉＣｏｐｙ 置顶", "剪贴板隐私与清理"), ("录屏权限", "隐私与扩展")] {
+        precondition(SettingsTopic.search(query).first?.title == first, "Search mismatch: " + query)
+    }
     let memory = MemorySnapshot(used: 8_000_000_000, total: 16_000_000_000, pressure: "正常")
     precondition(memory.percent == 50 && memory.label.contains("GB"))
     precondition(ThermalSnapshot(state: .serious).title == "偏高")
@@ -504,14 +511,37 @@ private func checkBatteryTools(in folder: URL) throws {
 @MainActor
 private func checkQuickSwitches() {
     _ = NSApplication.shared
-    let switches = QuickSwitches()
-    let menu = NSMenu()
+    let kit = Toolkit()
+    defer { kit.systemTools.power.stop() }
+    let previous = NSApp.mainMenu
+    kit.installApplicationMenu()
+    let keys = NSApp.mainMenu?.items.flatMap { $0.submenu?.items.map(\.keyEquivalent) ?? [] } ?? []
+    precondition(["w", "a", "c", "v", ",", "q"].allSatisfy(keys.contains))
+    NSApp.mainMenu = previous
+
+    let system = NSMenu()
+    kit.systemTools.populate(system)
+    let switches = kit.systemTools.quickSwitches
+    let menu = system.items[0].submenu!
+    let power = system.items[1].submenu!
+    precondition(menu.items.isEmpty && power.items.isEmpty)
+    power.delegate?.menuNeedsUpdate?(power)
+    precondition(power.items.contains { $0.title == "菜单栏监测" })
+    let clipboard = NSMenu()
+    kit.clipboardArchives.populate(clipboard)
+    let history = clipboard.items.first!.submenu!
+    precondition(history.items.isEmpty)
+    history.delegate?.menuNeedsUpdate?(history)
+    precondition(history.items.first?.title == "打开剪贴板历史…")
+    let count = history.numberOfItems
+    history.delegate?.menuNeedsUpdate?(history)
+    precondition(count == history.numberOfItems)
+    print("Application keys and lazy clipboard, power and switch menus passed")
     func refresh() {
-        menu.removeAllItems()
-        switches.populate(menu)
+        menu.delegate?.menuNeedsUpdate?(menu)
     }
     refresh()
-    precondition(menu.items.prefix(2).allSatisfy { $0.state == .off })
+    precondition(menu.numberOfItems > 10 && menu.items.prefix(2).allSatisfy { $0.state == .off })
     menu.performActionForItem(at: 0)
     menu.performActionForItem(at: 1)
     refresh()

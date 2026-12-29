@@ -11,20 +11,32 @@ struct ChipTemperature: Equatable {
 
 enum HardwareTemperature {
     static func select(_ samples: [(name: String, value: Double)]) -> ChipTemperature? {
+        readings(samples).chip
+    }
+
+    struct Readings {
+        let chip: ChipTemperature?
+        let battery: Double?
+    }
+
+    static func readings(_ samples: [(name: String, value: Double)]) -> Readings {
         let dies = samples.filter { sample in
             sample.name.localizedCaseInsensitiveContains("tdie")
                 && sample.value.isFinite && (15...115).contains(sample.value)
         }
-        guard let hottest = dies.max(by: { $0.value < $1.value }) else { return nil }
         let gauges = samples.filter { sample in
             sample.name.localizedCaseInsensitiveContains("gas gauge")
-                && sample.value.isFinite && (0...80).contains(sample.value)
+                && sample.value.isFinite && (0.1...80).contains(sample.value)
         }
         let battery = gauges.isEmpty ? nil : gauges.map(\.value).reduce(0, +) / Double(gauges.count)
-        return ChipTemperature(hotspot: hottest.value, sensor: hottest.name, battery: battery)
+        let chip = dies.max(by: { $0.value < $1.value }).map {
+            ChipTemperature(hotspot: $0.value, sensor: $0.name, battery: battery)
+        }
+        return Readings(chip: chip, battery: battery)
     }
 
-    static func read() -> ChipTemperature? { reader.read() }
+    // All HID calls, including discovery after wake, run on the sampling queue.
+    static func readSensors() -> Readings { reader.read() }
 
     private static let reader = Reader()
 
@@ -34,11 +46,10 @@ enum HardwareTemperature {
         private typealias Event = OpaquePointer
         private typealias Create = @convention(c) (CFAllocator?) -> Client?
         private typealias SetMatching = @convention(c) (Client, CFDictionary?) -> Void
-        private typealias CopyServices = @convention(c) (Client) -> CFArray?
+        private typealias CopyServices = @convention(c) (Client) -> Unmanaged<CFArray>?
         private typealias CopyEvent = @convention(c) (Service, Int64, Int32, Int64) -> Event?
         private typealias GetFloat = @convention(c) (Event, UInt32) -> Double
         private typealias CopyProperty = @convention(c) (Service, CFString) -> Unmanaged<CFTypeRef>?
-        private typealias Release = @convention(c) (CFTypeRef) -> Void
 
         private let create: Create?
         private let setMatching: SetMatching?
@@ -46,10 +57,9 @@ enum HardwareTemperature {
         private let copyEvent: CopyEvent?
         private let getFloat: GetFloat?
         private let copyProperty: CopyProperty?
-        private let release: Release?
         private var client: Client?
         private var services: CFArray?
-        private var ready = false
+        private var retryAfter = Date.distantPast
 
         init() {
             let handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY)
@@ -63,34 +73,46 @@ enum HardwareTemperature {
             copyEvent = symbol("IOHIDServiceClientCopyEvent", CopyEvent.self)
             getFloat = symbol("IOHIDEventGetFloatValue", GetFloat.self)
             copyProperty = symbol("IOHIDServiceClientCopyProperty", CopyProperty.self)
-            release = symbol("CFRelease", Release.self)
         }
 
-        func read() -> ChipTemperature? {
-            guard prepare(), let services, let copyEvent, let getFloat, let copyProperty, let release else { return nil }
+        deinit {
+            if let client { Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(client)).release() }
+        }
+
+        func read() -> Readings {
+            guard prepare(), let services, let copyEvent, let getFloat, let copyProperty else {
+                return Readings(chip: nil, battery: nil)
+            }
             var samples: [(name: String, value: Double)] = []
             let count = CFArrayGetCount(services)
             for index in 0..<count {
                 let service = unsafeBitCast(CFArrayGetValueAtIndex(services, index), to: Service.self)
                 guard let event = copyEvent(service, 15, 0, 0) else { continue }
                 let value = getFloat(event, 0xf0000)
-                release(unsafeBitCast(event, to: CFTypeRef.self))
+                Unmanaged<AnyObject>.fromOpaque(UnsafeRawPointer(event)).release()
                 guard value.isFinite else { continue }
                 let name = copyProperty(service, "Product" as CFString)?.takeRetainedValue() as? String ?? "传感器"
                 samples.append((name, value))
             }
-            return HardwareTemperature.select(samples)
+            let result = HardwareTemperature.readings(samples)
+            if result.chip == nil && samples.isEmpty {
+                self.services = nil
+                retryAfter = Date().addingTimeInterval(60)
+            }
+            return result
         }
 
         private func prepare() -> Bool {
-            if ready { return services != nil }
-            ready = true
-            guard let create, let setMatching, let copyServices, let client = create(kCFAllocatorDefault) else { return false }
+            if services != nil { return true }
+            guard Date() >= retryAfter, let create, let setMatching, let copyServices else { return false }
+            retryAfter = Date().addingTimeInterval(60)
+            if client == nil { client = create(kCFAllocatorDefault) }
+            guard let client else { return false }
             let matching = ["PrimaryUsagePage": Int32(0xff00), "PrimaryUsage": Int32(5)] as CFDictionary
             setMatching(client, matching)
-            guard let services = copyServices(client), CFArrayGetCount(services) > 0 else { return false }
-            self.client = client
+            guard let services = copyServices(client)?.takeRetainedValue(), CFArrayGetCount(services) > 0 else { return false }
             self.services = services
+            retryAfter = .distantPast
             return true
         }
     }

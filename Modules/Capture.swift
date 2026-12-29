@@ -124,7 +124,7 @@ extension Toolkit {
         var output: URL?
         if destination == "clipboard" && region == nil && windowID == nil {
             arguments += ["-c"]
-        } else if destination != "file" {
+        } else {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             do {
                 try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -135,16 +135,19 @@ extension Toolkit {
             }
             temporary = directory
             output = directory.appendingPathComponent("capture.png")
-        } else {
-            let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask)[0]
-            let stamp = Date.now.formatted(.iso8601.year().month().day().time(includingFractionalSeconds: true))
-                .replacingOccurrences(of: ":", with: "-")
-            output = desktop.appendingPathComponent("截图 \(stamp).png")
         }
         if let output { arguments.append(output.path) }
         process.arguments = arguments
         process.terminationHandler = { [weak self, temporary, output] completed in
             let failed = completed.terminationStatus != 0
+            let fileResult: Result<URL, Error>? = {
+                guard destination == "file", !failed, let output, FileManager.default.fileExists(atPath: output.path)
+                else { return nil }
+                return Result {
+                    let folder = try MediaDestination.screenshot.directory()
+                    return try MediaDestination.publishScreenshot(output, in: folder)
+                }
+            }()
             DispatchQueue.main.async {
                 defer { if let temporary { try? FileManager.default.removeItem(at: temporary) } }
                 guard let self else { return }
@@ -154,12 +157,17 @@ extension Toolkit {
                     if mode == "pointed-window" {
                         self.showMessage("窗口截图未完成", "确认该窗口仍打开，并检查 kintool 的屏幕录制权限。")
                     } else if mode != "window" {
-                        self.showMessage("截图未完成", "请检查「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」，保存到桌面时也请检查桌面访问权限。")
+                        self.showMessage("截图未完成", "请检查「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」。")
                     }
                     return
                 }
                 if let output, temporary != nil {
-                    if destination == "clipboard" {
+                    if let fileResult {
+                        if case let .failure(error) = fileResult {
+                            self.showMessage("未能保存截图", error.localizedDescription + "\n图片将在标注窗口打开，可另存为 PNG。")
+                            self.openImage(output, action: .annotate, title: "截图 · 尚未保存")
+                        }
+                    } else if destination == "clipboard" {
                         do {
                             let data = try Data(contentsOf: output)
                             let item = NSPasteboardItem()

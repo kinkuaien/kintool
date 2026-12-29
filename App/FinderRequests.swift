@@ -14,6 +14,24 @@ extension Toolkit {
 
         guard finderMenuPreferences.shows(request.command) else { return }
 
+        let busy: Bool
+        switch request.command {
+        case .zip, .encryptedZIP, .sevenZip, .quickZIP, .quick7z, .individualZIP, .batchArchive:
+            busy = clipboardArchives.isCompressing
+        case .previewArchive, .extract, .extractHere:
+            busy = extractor.isExtracting
+        case .copyTo, .moveTo, .renameBatch, .groupByFileName, .convertImage:
+            busy = isPerformingFinderBatch
+        case .addToShelf:
+            busy = workflows.shelfFileWorkPending
+        default:
+            busy = false
+        }
+        if busy {
+            showMessage("上一次操作尚未完成", "这次操作没有开始。请等上一次文件操作结束后重试。")
+            return
+        }
+
         // URL handlers accept requests from other local apps. Writes and launching Terminal
         // require user interaction before proceeding.
         switch request.command {

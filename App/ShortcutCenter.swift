@@ -75,10 +75,10 @@ enum CaptureShortcut: String, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
-        case .screenshot: "选择屏幕区域并将截图复制到剪贴板。"
-        case .lastRegionScreenshot: "重新截取上次的屏幕位置并复制到剪贴板。"
-        case .fixedRegionScreenshot: "用已保存尺寸定位选区，点击后复制到剪贴板。"
-        case .pointedWindowScreenshot: "立即截取光标下的窗口并复制到剪贴板。"
+        case .screenshot: "框选屏幕区域，\(ScreenshotAction.shortcut.title)。"
+        case .lastRegionScreenshot: "重复截取上次选区，\(ScreenshotAction.shortcut.title)。"
+        case .fixedRegionScreenshot: "定位固定选区，点击后\(ScreenshotAction.shortcut.title)。"
+        case .pointedWindowScreenshot: "截取光标下的窗口，\(ScreenshotAction.shortcut.title)。"
         case .startVideo: "选择屏幕或窗口，录制画面。"
         case .startRegionVideo: "框选一块显示器内的区域并录制画面。"
         case .stopVideo: "停止录制并保存 MP4，也可取消录屏选区。"

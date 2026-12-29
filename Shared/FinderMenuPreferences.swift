@@ -19,6 +19,21 @@ struct FinderMenuPreferences: Equatable {
         }
     }
 
+    var sizeOnly: Bool {
+        get { options["sizeOnly"] ?? false }
+        set { options["sizeOnly"] = newValue }
+    }
+
+    var backgroundSize: Bool {
+        get { options["backgroundSize"] ?? true }
+        set { options["backgroundSize"] = newValue }
+    }
+
+    var localVolumes: Bool {
+        get { options["localVolumes"] ?? false }
+        set { options["localVolumes"] = newValue }
+    }
+
     var pdfPreviewEnabled: Bool {
         get { options[Self.pdfPreviewKey] ?? true }
         set { options[Self.pdfPreviewKey] = newValue }
@@ -31,7 +46,8 @@ struct FinderMenuPreferences: Equatable {
     }
 
     func shows(_ command: FinderCommand) -> Bool {
-        isEnabled(command) && (command != .previewPDF || pdfPreviewEnabled)
+        if sizeOnly { return command == .showSize }
+        return isEnabled(command) && (command != .previewPDF || pdfPreviewEnabled)
     }
 
     static func read() -> Self {

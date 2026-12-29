@@ -15,6 +15,7 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return false
         }
         let foldersChanged = finderMenuPreferences.watchedFolderPaths != updated.watchedFolderPaths
+            || finderMenuPreferences.localVolumes != updated.localVolumes
         finderMenuPreferences = updated
         if foldersChanged {
             DistributedNotificationCenter.default().postNotificationName(FinderMenuPreferences.watchedFoldersChanged,
@@ -82,7 +83,7 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     var videoMessage: String? {
-        if #available(macOS 15.0, *) { return video.message }
+        if #available(macOS 15.0, *) { return video.recordedDuration ?? video.message }
         return nil
     }
 
@@ -151,6 +152,7 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         defaults.register(defaults: ["scrollSpeed": 1])
+        installApplicationMenu()
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
         clipboardArchives.restoreHistory()
@@ -205,19 +207,20 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for (action, center) in captureShortcuts {
             center.restore(active: !action.requiresVideo || videoPhase != .unavailable) { [weak self] in
                 guard let self, self.settingsWindow?.handleCurrentShortcutIfRecording(.capture(action)) != true else { return }
+                let destination = ScreenshotAction.shortcut.rawValue
                 switch action {
                 case .screenshot:
-                    self.startScreenshot(mode: "region", destination: "clipboard")
+                    self.startScreenshot(mode: "region", destination: destination)
                 case .lastRegionScreenshot:
-                    self.startScreenshot(mode: "last-region", destination: "clipboard")
+                    self.startScreenshot(mode: "last-region", destination: destination)
                 case .fixedRegionScreenshot:
-                    self.startScreenshot(mode: "fixed-region", destination: "clipboard")
+                    self.startScreenshot(mode: "fixed-region", destination: destination)
                 case .pointedWindowScreenshot:
-                    self.captureWindowUnderCursor()
+                    self.captureWindowUnderCursor(destination: destination)
                 case .startVideo:
-                    self.startVideo(systemAudio: false)
+                    self.startVideo(systemAudio: VideoPreferences.shortcutAudio)
                 case .startRegionVideo:
-                    self.startVideo(systemAudio: false, region: true)
+                    self.startVideo(systemAudio: VideoPreferences.shortcutAudio, region: true)
                 case .stopVideo:
                     self.stopVideo()
                 }
@@ -237,13 +240,26 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
 
+    private var pendingWork: [String] {
+        var work: [String] = []
+        if clipboardArchives.isCompressing { work.append("压缩文件") }
+        if extractor.isExtracting { work.append("读取或解压归档") }
+        if isPerformingFinderBatch { work.append("批量处理文件") }
+        if workflows.shelfFileWorkPending { work.append("处理暂存架文件") }
+        if capture != nil { work.append("截取或保存图片") }
+        if scrollingScreenshot.state.active { work.append("拼接长截图") }
+        if systemTools.power.shortcutRunning { work.append("设置充电上限") }
+        return work
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if videoPhase.hasSession {
             showMessage("录屏尚未结束", "请先停止录屏，等待视频保存后再退出。")
             return .terminateCancel
         }
-        if workflows.shelfFileWorkPending {
-            showMessage("暂存架正在处理文件", "请等待操作完成后再退出。")
+        let pending = pendingWork
+        if !pending.isEmpty {
+            showMessage("正在" + pending.joined(separator: "、"), "请先完成或取消当前操作，再退出 kintool。")
             return .terminateCancel
         }
         if videoPhase.isSelecting { stopVideo() }
@@ -311,18 +327,28 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func appendSystemStatus(_ battery: BatteryTools) {
-        guard battery.showSystemStatus, let memory = battery.memory else { return }
-        let existing = status.button?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let summary = [battery.chip?.menuText, "内存\(memory.percent)%"].compactMap { $0 }.joined(separator: " ")
-        status.button?.title = existing.isEmpty ? summary : existing + " " + summary
-        status.length = NSStatusItem.variableLength
-        status.button?.imagePosition = status.button?.image == nil ? .noImage : .imageLeft
-        let thermal = "温控 " + battery.thermal.detail
-        let memoryText = "内存 \(memory.label) · \(memory.percent)% · 压力\(memory.pressure)"
-        status.button?.toolTip = [status.button?.toolTip, battery.chip?.detail, thermal, memoryText].compactMap { $0 }.joined(separator: "\n")
-        if battery.thermal.state == .critical || memory.percent >= battery.memoryLimit {
+        let summary = battery.menuTelemetry.text(chip: battery.chip, memory: battery.memory)
+        if !summary.isEmpty {
+            let existing = status.button?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            status.button?.title = existing.isEmpty ? summary : existing + " " + summary
+            status.length = NSStatusItem.variableLength
+            status.button?.imagePosition = status.button?.image == nil ? .noImage : .imageLeft
+        }
+        let memoryText = battery.memory.map { "内存 \($0.label) · \($0.percent)% · 压力\($0.pressure)" }
+        status.button?.toolTip = [status.button?.toolTip, battery.chip?.detail, battery.thermal.detail, memoryText]
+            .compactMap { $0 }.joined(separator: "\n")
+        let warnMemory = (battery.menuTelemetry == .both || battery.menuTelemetry == .memory)
+            && (battery.memory?.percent ?? 0) >= battery.memoryLimit
+        if warnMemory || (battery.menuTelemetry != .off && battery.thermal.state == .critical) {
             status.button?.contentTintColor = .systemRed
         }
+    }
+
+    @objc func openScreenshotFolder() {
+        do {
+            let directory = try MediaDestination.screenshot.directory()
+            if !NSWorkspace.shared.open(directory) { throw CocoaError(.fileReadUnknown) }
+        } catch { showMessage("无法打开截图文件夹", error.localizedDescription) }
     }
 
     @objc private func beginSilentVideo() { startVideo(systemAudio: false) }
@@ -381,17 +407,18 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let screenshots = NSMenu(title: "截图")
         for (title, mode, clipboard) in [
             ("区域 → 剪贴板", "region", true), ("上次选区 → 剪贴板", "last-region", true), ("窗口 → 剪贴板", "window", true),
-            ("主屏幕 → 剪贴板", "screen", true), ("区域 → 桌面 PNG", "region", false),
-            ("窗口 → 桌面 PNG", "window", false), ("主屏幕 → 桌面 PNG", "screen", false),
-            ("固定尺寸 → 剪贴板", "fixed-region", true), ("固定尺寸 → 桌面 PNG", "fixed-region", false),
+            ("主屏幕 → 剪贴板", "screen", true), ("区域 → 保存 PNG", "region", false),
+            ("窗口 → 保存 PNG", "window", false), ("主屏幕 → 保存 PNG", "screen", false),
+            ("固定尺寸 → 剪贴板", "fixed-region", true), ("固定尺寸 → 保存 PNG", "fixed-region", false),
             ("光标下窗口延时 2 秒 → 剪贴板", "pointed-window", true),
-            ("光标下窗口延时 2 秒 → 桌面 PNG", "pointed-window", false),
-            ("主屏幕延时 5 秒 → 桌面 PNG", "delay", false)
+            ("光标下窗口延时 2 秒 → 保存 PNG", "pointed-window", false),
+            ("主屏幕延时 5 秒 → 保存 PNG", "delay", false)
         ] {
             let item = add(title, #selector(takeScreenshot(_:)), to: screenshots)
             item.representedObject = [mode, clipboard ? "clipboard" : "file"]
             item.isEnabled = !captureActive && !videoPhase.isSelecting && (mode != "last-region" || lastScreenshotRegion != nil)
         }
+        add("打开截图文件夹", #selector(openScreenshotFolder), to: screenshots)
         screenshots.addItem(.separator())
         for (title, action) in [
             ("区域截图并标注", #selector(screenshotAnnotate)),
@@ -489,7 +516,8 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
         add("显示软件界面", #selector(openSettings), to: menu)
         add("Finder 右键服务说明…", #selector(showFinderHelp), to: menu)
         menu.addItem(.separator())
-        add("退出kintool", #selector(quit), to: menu)
+        for title in pendingWork { add("正在" + title + "…", nil, to: menu).isEnabled = false }
+        add("退出 kintool", #selector(quit), to: menu)
     }
 
     @discardableResult
@@ -594,6 +622,34 @@ final class Toolkit: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = title
         alert.informativeText = detail
         alert.runModal()
+    }
+
+    // Accessory apps have no storyboard-provided menu. A responder-chain Edit
+    // menu lets AppKit text fields handle the standard keyboard equivalents.
+    func installApplicationMenu() {
+        let main = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let menu = NSMenu(title: title)
+            main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+            return menu
+        }
+
+        let app = submenu("kintool")
+        app.addItem(withTitle: "显示软件界面", action: #selector(openSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "退出 kintool", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let edit = submenu("编辑")
+        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
+        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let window = submenu("窗口")
+        window.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        window.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        NSApp.mainMenu = main
     }
 
     @objc func openSettings() {

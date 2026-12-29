@@ -120,32 +120,45 @@ struct MemorySnapshot: Equatable {
     var label: String { "\(Self.text(used)) / \(Self.text(total))" }
 
     static func read() -> MemorySnapshot? {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
         var statistics = vm_statistics64()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &statistics) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(host, HOST_VM_INFO64, $0, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
         var page: vm_size_t = 0
-        guard host_page_size(mach_host_self(), &page) == KERN_SUCCESS, page > 0 else { return nil }
-        var total: UInt64 = 0
-        var length = MemoryLayout<UInt64>.size
-        guard sysctlbyname("hw.memsize", &total, &length, nil, 0) == 0, total > 0 else { return nil }
-        let usedPages = UInt64(statistics.active_count) + UInt64(statistics.inactive_count)
-            + UInt64(statistics.wire_count) + UInt64(statistics.compressor_page_count)
-        let used = min(total, usedPages * UInt64(page))
-        return MemorySnapshot(used: used, total: total, pressure: pressure(statistics))
+        guard host_page_size(host, &page) == KERN_SUCCESS, page > 0 else { return nil }
+        let total = ProcessInfo.processInfo.physicalMemory
+        guard total > 0 else { return nil }
+        let used = min(total, usedPages(statistics) * UInt64(page))
+        var level: Int32 = 0
+        var length = MemoryLayout.size(ofValue: level)
+        let ok = sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &length, nil, 0) == 0
+        let pressure = pressureName(ok && length == MemoryLayout<Int32>.size ? level : nil)
+        return MemorySnapshot(used: used, total: total, pressure: pressure)
     }
 
-    private static func pressure(_ statistics: vm_statistics64) -> String {
-        let denominator = Double(statistics.free_count) + Double(statistics.inactive_count) + Double(statistics.purgeable_count)
-        guard denominator > 0 else { return "紧张" }
-        let ratio = (Double(statistics.compressor_page_count) + Double(statistics.speculative_count)) / denominator
-        if ratio >= 1.2 { return "紧张" }
-        if ratio >= 0.5 { return "偏高" }
-        return "正常"
+    // File-backed cache can be reclaimed. Count resident anonymous, wired and
+    // compressed pages without charging the user for reclaimable file cache.
+    static func usedPages(_ stats: vm_statistics64) -> UInt64 {
+        let resident = UInt64(stats.active_count) + UInt64(stats.inactive_count)
+            + UInt64(stats.speculative_count) + UInt64(stats.wire_count)
+            + UInt64(stats.compressor_page_count)
+        let reclaimable = UInt64(stats.external_page_count) + UInt64(stats.purgeable_count)
+        return resident - min(resident, reclaimable)
+    }
+
+    static func pressureName(_ level: Int32?) -> String {
+        switch level {
+        case 1: "正常"
+        case 2: "偏高"
+        case 4: "紧张"
+        default: "未知"
+        }
     }
 
     private static func text(_ bytes: UInt64) -> String {
@@ -189,17 +202,21 @@ enum BatteryMenuStyle: Int, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class BatteryTools: NSObject {
+final class BatteryTools: NSObject, NSMenuDelegate {
     private let defaults = UserDefaults.standard
     private let shortcutKey = "BatteryTools.chargeLimitShortcut"
     private let warningKey = "BatteryTools.temperatureWarning"
     private let thermalWarningKey = "BatteryTools.thermalWarning"
     private let memoryWarningKey = "BatteryTools.memoryWarning"
     private var timer: Timer?
-    private var hot = false
-    private var low = false
-    private var thermalHot = false
-    private var memoryHot = false
+    private var hot = ThresholdWarning()
+    private var low = ThresholdWarning()
+    private var thermalHot = ThresholdWarning()
+    private var memoryHot = ThresholdWarning()
+    private static let samplingQueue = DispatchQueue(label: "kintool.telemetry", qos: .utility)
+    private var sampling = false
+    private var stopped = false
+    private(set) var history = TelemetryHistory()
     private(set) var telemetry: BatteryTelemetry?
     private(set) var memory: MemorySnapshot?
     private(set) var thermal = ThermalSnapshot.read()
@@ -219,54 +236,83 @@ final class BatteryTools: NSObject {
     var maximumTemperature: Int {
         get { (25...55).contains(defaults.integer(forKey: "BatteryTools.maximumTemperature"))
             ? defaults.integer(forKey: "BatteryTools.maximumTemperature") : 35 }
-        set { defaults.set(min(55, max(25, newValue)), forKey: "BatteryTools.maximumTemperature"); sample() }
+        set { defaults.set(min(55, max(25, newValue)), forKey: "BatteryTools.maximumTemperature"); evaluateWarnings() }
     }
 
     var lowWarning: Bool {
         get { defaults.bool(forKey: "BatteryTools.lowWarning") }
-        set { defaults.set(newValue, forKey: "BatteryTools.lowWarning"); sample() }
+        set { defaults.set(newValue, forKey: "BatteryTools.lowWarning"); evaluateWarnings() }
     }
 
     var lowLimit: Int {
         get { (5...50).contains(defaults.integer(forKey: "BatteryTools.lowLimit"))
             ? defaults.integer(forKey: "BatteryTools.lowLimit") : 10 }
-        set { defaults.set(min(50, max(5, newValue)), forKey: "BatteryTools.lowLimit"); sample() }
+        set { defaults.set(min(50, max(5, newValue)), forKey: "BatteryTools.lowLimit"); evaluateWarnings() }
     }
 
     var thermalWarning: Bool {
         get { defaults.object(forKey: thermalWarningKey) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: thermalWarningKey); sample() }
+        set { defaults.set(newValue, forKey: thermalWarningKey); evaluateWarnings() }
     }
 
     var memoryWarning: Bool {
         get { defaults.object(forKey: memoryWarningKey) as? Bool ?? true }
-        set { defaults.set(newValue, forKey: memoryWarningKey); sample() }
+        set { defaults.set(newValue, forKey: memoryWarningKey); evaluateWarnings() }
     }
 
     var memoryLimit: Int {
         get { (70...95).contains(defaults.integer(forKey: "BatteryTools.memoryLimit"))
             ? defaults.integer(forKey: "BatteryTools.memoryLimit") : 85 }
-        set { defaults.set(min(95, max(70, newValue)), forKey: "BatteryTools.memoryLimit"); sample() }
+        set { defaults.set(min(95, max(70, newValue)), forKey: "BatteryTools.memoryLimit"); evaluateWarnings(); onChange?() }
     }
 
-    var showSystemStatus: Bool {
-        get { defaults.object(forKey: "BatteryTools.showSystemStatus") as? Bool ?? true }
-        set { defaults.set(newValue, forKey: "BatteryTools.showSystemStatus"); onChange?() }
+    var menuTelemetry: MenuTelemetry {
+        get {
+            guard defaults.object(forKey: "BatteryTools.showSystemStatus") as? Bool ?? true else { return .off }
+            return MenuTelemetry(rawValue: defaults.integer(forKey: "BatteryTools.telemetryMode")) ?? .both
+        }
+        set {
+            defaults.set(newValue != .off, forKey: "BatteryTools.showSystemStatus")
+            if newValue != .off { defaults.set(newValue.rawValue, forKey: "BatteryTools.telemetryMode") }
+            onChange?()
+        }
     }
+
+    var sampleInterval: SampleInterval {
+        get { SampleInterval(rawValue: defaults.integer(forKey: "BatteryTools.sampleInterval")) ?? .normal }
+        set {
+            defaults.set(newValue.rawValue, forKey: "BatteryTools.sampleInterval")
+            schedule()
+            sample()
+        }
+    }
+
     private(set) var shortcutRunning = false
     private(set) var observedLimit: Int?
 
     override init() {
         super.init()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
+                                                         name: NSWorkspace.didWakeNotification, object: nil)
         sample()
-        let timer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
+        schedule()
+    }
+
+    @objc private func didWake() { sample() }
+
+    private func schedule() {
+        timer?.invalidate()
+        let interval = sampleInterval.seconds
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.sample() }
         }
+        timer.tolerance = interval * 0.1
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    func populate(_ menu: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
         menu.autoenablesItems = false
         if let battery = telemetry {
             if let percent = battery.percent { add("电量 \(percent)%", to: menu).isEnabled = false }
@@ -278,7 +324,7 @@ final class BatteryTools: NSObject {
             }
             let degrees = battery.temperature ?? chip?.battery
             let temperature = degrees.map { String(format: "电池温度 %.1f°C", $0) } ?? "电池温度不可用"
-            add(temperature + (hot ? " · 高温提醒" : ""), to: menu).isEnabled = false
+            add(temperature + (hot.active ? " · 高温提醒" : ""), to: menu).isEnabled = false
             if let cycles = battery.cycles { add("电池循环 \(cycles) 次", to: menu).isEnabled = false }
             menu.addItem(.separator())
             let warning = add("外接电源时提醒电池达到 \(maximumTemperature)°C", #selector(toggleWarning), to: menu)
@@ -302,8 +348,14 @@ final class BatteryTools: NSObject {
         thermalItem.state = thermalWarning ? .on : .off
         let memoryItem = add("内存达到 \(memoryLimit)% 时提醒", #selector(toggleMemoryWarning), to: menu)
         memoryItem.state = memoryWarning ? .on : .off
-        let statusItem = add("菜单栏显示温度和内存", #selector(toggleSystemStatus), to: menu)
-        statusItem.state = showSystemStatus ? .on : .off
+        let statusItem = add("菜单栏监测", to: menu)
+        let options = NSMenu()
+        for mode in MenuTelemetry.allCases {
+            let item = add(mode.title, #selector(selectTelemetry(_:)), to: options)
+            item.tag = mode.rawValue
+            item.state = menuTelemetry == mode ? .on : .off
+        }
+        statusItem.submenu = options
 
         add("打开系统电池设置", #selector(openBatterySettings), to: menu)
         if #available(macOS 26.4, *) {
@@ -336,58 +388,57 @@ final class BatteryTools: NSObject {
     @objc private func toggleWarning() { setTemperatureWarning(!temperatureWarningEnabled) }
     @objc private func toggleThermalWarning() { thermalWarning.toggle() }
     @objc private func toggleMemoryWarning() { memoryWarning.toggle() }
-    @objc private func toggleSystemStatus() { showSystemStatus.toggle() }
+    @objc private func selectTelemetry(_ item: NSMenuItem) {
+        if let mode = MenuTelemetry(rawValue: item.tag) { menuTelemetry = mode }
+    }
 
     func setTemperatureWarning(_ enabled: Bool) {
         defaults.set(enabled, forKey: warningKey)
-        sample()
+        evaluateWarnings()
     }
 
-    private func sample() {
-        let latest = BatteryTelemetry.read()
-        let latestMemory = MemorySnapshot.read()
-        let latestThermal = ThermalSnapshot.read()
-        let latestChip = HardwareTemperature.read()
-        if telemetry != latest || memory != latestMemory || thermal != latestThermal || chip != latestChip {
-            telemetry = latest
-            memory = latestMemory
-            thermal = latestThermal
-            chip = latestChip
-            onChange?()
-        }
-        if temperatureWarningEnabled, let latest, latest.onPower, let temperature = latest.temperature {
-            if !hot && temperature >= Double(maximumTemperature) {
-                hot = true
-                NSSound.beep()
-            } else if hot && temperature <= Double(maximumTemperature - 2) {
-                hot = false
+    func sample() {
+        guard !stopped, !sampling else { return }
+        sampling = true
+        Self.samplingQueue.async { [weak self] in
+            let reading = autoreleasepool { SystemReading.read() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.stopped else { return }
+                self.sampling = false
+                self.apply(reading)
             }
-        } else {
-            hot = false
         }
-        if lowWarning, let latest, !latest.onPower, let percent = latest.percent {
-            if !low && percent <= lowLimit {
-                low = true
-                NSSound.beep()
-            } else if percent >= lowLimit + 3 {
-                low = false
-            }
-        } else {
-            low = false
-        }
-        if thermalWarning, thermal.state == .serious || thermal.state == .critical {
-            if !thermalHot { thermalHot = true; NSSound.beep() }
-        } else if thermal.state == .nominal || thermal.state == .fair {
-            thermalHot = false
-        }
-        if memoryWarning, let memory, memory.percent >= memoryLimit {
-            if !memoryHot { memoryHot = true; NSSound.beep() }
-        } else if let memory, memory.percent <= memoryLimit - 5 {
-            memoryHot = false
-        }
+    }
+
+    private func apply(_ reading: SystemReading) {
+        let changed = telemetry != reading.battery || memory != reading.memory ||
+            thermal != reading.thermal || chip != reading.chip
+        telemetry = reading.battery
+        memory = reading.memory
+        thermal = reading.thermal
+        chip = reading.chip
+        history.record(TrendSample(reading, interval: sampleInterval))
+        evaluateWarnings()
+        if changed { onChange?() }
+    }
+
+    private func evaluateWarnings() {
+        let degrees = temperatureWarningEnabled && telemetry?.onPower == true ? telemetry?.temperature : nil
+        let percent = lowWarning && telemetry?.onPower == false ? telemetry?.percent : nil
+        let hotNow = thermal.state == .serious || thermal.state == .critical
+        let alert = [
+            hot.update(degrees, limit: Double(maximumTemperature), margin: 2),
+            low.update(percent.map { -Double($0) }, limit: -Double(lowLimit), margin: 3),
+            thermalHot.update(thermalWarning && hotNow ? 1 : nil, limit: 1, margin: 1),
+            memoryHot.update(memoryWarning ? memory.map { Double($0.percent) } : nil,
+                             limit: Double(memoryLimit), margin: 5)
+        ]
+        if alert.contains(true) { NSSound.beep() }
     }
 
     func stop() {
+        stopped = true
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         timer?.invalidate()
         timer = nil
     }

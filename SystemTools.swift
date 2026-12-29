@@ -174,11 +174,11 @@ final class SystemTools: NSObject {
 
     func populate(_ menu: NSMenu) {
         let switches = NSMenu(title: "快捷开关")
-        quickSwitches.populate(switches)
+        switches.delegate = quickSwitches
         itemWithSubmenu("快捷开关", switches, in: menu)
 
         let battery = NSMenu(title: "电池")
-        power.populate(battery)
+        battery.delegate = power
         itemWithSubmenu("电池", battery, in: menu)
 
         let apps = NSMenu(title: "XApp")
@@ -596,6 +596,7 @@ final class SystemTools: NSObject {
         let timer = Timer(timeInterval: interval, repeats: true) { timer in
             MainActor.assumeIsolated { action() }
         }
+        timer.tolerance = interval * 0.1
         RunLoop.main.add(timer, forMode: .common)
         return timer
     }

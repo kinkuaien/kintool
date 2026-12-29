@@ -3,3 +3,18 @@ build/
 .swiftpm/
 .build/
 *.xcuserstate
+
+# Local signing material, build logs and temporary bundles
+.env
+.env.*
+!.env.example
+*.p8
+*.p12
+*.pem
+*.key
+*.provisionprofile
+*.mobileprovision
+*.log
+*.app/
+*.dmg
+*.pkg

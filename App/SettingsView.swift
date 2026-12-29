@@ -7,6 +7,11 @@ struct SettingsView: View {
     @State private var destination: String?
     @FocusState private var searching: Bool
     @AppStorage("favoriteSettings") private var favorites = SettingsTopic.defaultFavorites
+    @AppStorage("Screenshot.shortcutAction") private var screenshotAction = ScreenshotAction.clipboard
+    @AppStorage("Screenshot.hideSettings") private var hideSettingsForCapture = true
+    @AppStorage("Video.frameRate") private var recordingFPS = 30
+    @AppStorage("Video.cursor") private var recordingCursor = true
+    @AppStorage("Video.shortcutAudio") private var recordingAudio = false
     @State private var fixedWidth = String(FixedScreenshotSize.load().width)
     @State private var fixedHeight = String(FixedScreenshotSize.load().height)
 
@@ -278,8 +283,7 @@ struct SettingsView: View {
                         }
                     }
                     Divider()
-                    row("记录并保存在本机", model.state.clipCanRecord ? "支持文字、富文本和常见图片。"
-                        : "已有历史无法读取，可从菜单栏检查或清空历史。") {
+                    row("记录并保存在本机", model.state.clipMessage ?? "支持文字、富文本和常见图片。") {
                         settingSwitch("记录剪贴板历史", model.state.clipRecording, model.recordClipboard)
                             .disabled(!model.state.clipCanRecord)
                     }
@@ -287,6 +291,33 @@ struct SettingsView: View {
                     row("暂停本次记录") {
                         settingSwitch("暂停本次记录", model.state.clipPaused, model.pauseClipboard)
                             .disabled(!model.state.clipRecording)
+                    }
+                }
+            }
+            section("剪贴板隐私与清理") {
+                rows {
+                    row("记录图片", "关闭后跳过带图片的剪贴板项。已有记录保持不变。") {
+                        settingSwitch("记录图片", model.state.clipImages, model.recordImages)
+                    }
+                    Divider()
+                    row("排除应用", "按前台应用和来源标记过滤。后台复制可能无法识别，处理敏感信息时可暂停记录。") {
+                        Button("添加应用…", action: model.excludeClipboardApps)
+                    }
+                    ForEach(model.state.clipExclusions.keys.sorted(), id: \.self) { identifier in
+                        Divider()
+                        row(model.state.clipExclusions[identifier] ?? identifier, identifier) {
+                            Button("移除") { model.allowClipboard(identifier) }
+                                .accessibilityLabel("移除剪贴板例外 " + identifier)
+                        }
+                    }
+                    Divider()
+                    row("本地历史", "\(model.state.clipCount) 项 · \(FileSizeReport.formatted(Int64(model.state.clipBytes)))。普通记录不含置顶、分组与队列中的项目。") {
+                        Menu("清理…") {
+                            Button("清理普通记录（\(model.state.clipOrdinary)）…", action: model.clearOrdinaryClips)
+                                .disabled(model.state.clipOrdinary == 0)
+                            Divider()
+                            Button("清空全部历史…", role: .destructive, action: model.clearAllClips)
+                        }.disabled(model.state.clipCount == 0 && model.state.clipMessage == nil)
                     }
                 }
             }
@@ -336,6 +367,22 @@ struct SettingsView: View {
                     row("系统扩展", model.state.finderEnabled ? "已启用" : "请先在系统设置中启用。") {
                         Button("管理系统扩展…", action: model.manageFinder)
                     }
+                    Divider()
+                    row("仅显示大小", "暂时隐藏 kintool 的其他右键操作，关闭后恢复原有选择。") {
+                        settingSwitch("仅显示大小", model.state.finderMenu.sizeOnly) { model.setFinderOption(\.sizeOnly, $0) }
+                    }
+                    Divider()
+                    row("右键空白处统计当前目录", "不自动统计整块磁盘。关闭后仍可右键选中的文件夹。") {
+                        settingSwitch("右键空白处统计当前目录", model.state.finderMenu.backgroundSize) {
+                            model.setFinderOption(\.backgroundSize, $0)
+                        }.disabled(!model.state.finderMenu.shows(.showSize))
+                    }
+                    Divider()
+                    row("自动包含外接磁盘", "加入已挂载的本地卷，跳过网络卷。也可在下方单独指定目录。") {
+                        settingSwitch("自动包含外接磁盘", model.state.finderMenu.localVolumes) {
+                            model.setFinderOption(\.localVolumes, $0)
+                        }
+                    }
                 }
             }
             section("扩展目录") {
@@ -378,7 +425,7 @@ struct SettingsView: View {
                 row(command.title, command == .showSize ? "在一级菜单显示所选项目的总大小。大目录计算完成后，可再次右键查看。" : pdfOff ? "请先在「PDF 预览」页开启功能。" : nil) {
                     settingSwitch(command.title, model.state.finderMenu.shows(command)) {
                         model.setFinderCommand(command, enabled: $0)
-                    }.disabled(pdfOff)
+                    }.disabled(pdfOff || model.state.finderMenu.sizeOnly)
                 }
             }
         }
@@ -487,6 +534,15 @@ struct SettingsView: View {
     }
 
     private var battery: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            section("资源趋势") {
+                TelemetryView(history: model.state.history)
+            }
+            batterySettings
+        }
+    }
+
+    private var batterySettings: some View {
         section("状态与充电设置") {
             rows {
                 if let battery = model.state.battery {
@@ -516,7 +572,7 @@ struct SettingsView: View {
                     Text("未检测到内置电池。")
                 }
                 Divider()
-                row("芯片温度", model.state.chip.map { "来自 \($0.sensor)。这是芯片温度传感器，不是电池温度。" } ?? "当前读不到芯片温度传感器，仍可查看系统温控状态。") {
+                row("芯片温度", model.state.chip.map { "来自 \($0.sensor)。显示芯片传感器的最高读数。" } ?? "当前读不到芯片温度传感器，仍可查看系统温控状态。") {
                     Text(model.state.chip.map { String(format: "%.1f °C", $0.hotspot) } ?? "—").monospacedDigit()
                 }
                 Divider()
@@ -528,8 +584,16 @@ struct SettingsView: View {
                     Text(model.state.memory.map { "\($0.percent)%" } ?? "—").monospacedDigit()
                 }
                 Divider()
-                row("菜单栏显示温度和内存", "录屏或录音时仍优先显示录制状态。") {
-                    settingSwitch("菜单栏显示温度和内存", model.state.showSystemStatus, model.showSystemStatus)
+                row("菜单栏监测", "录屏或录音时优先显示录制状态。") {
+                    Picker("菜单栏监测", selection: Binding(get: { model.state.menuTelemetry }, set: model.menuTelemetry)) {
+                        ForEach(MenuTelemetry.allCases) { Text($0.title).tag($0) }
+                    }.labelsHidden()
+                }
+                Divider()
+                row("采样间隔", "同时影响曲线、菜单栏读数和提醒。") {
+                    Picker("采样间隔", selection: Binding(get: { model.state.sampleInterval }, set: model.sampleInterval)) {
+                        ForEach(SampleInterval.allCases) { Text("\($0.rawValue) 秒").tag($0) }
+                    }.labelsHidden()
                 }
                 Divider()
                 row("温控提醒", "系统进入偏高或严重状态时播放一次提示音。") {
@@ -729,9 +793,9 @@ struct SettingsView: View {
                         model.captureFixedRegion()
                     }
                     .disabled(fixedScreenshotSize == nil || model.state.captureActive)
-                    Button("截到桌面") {
+                    Button("保存 PNG") {
                         fixedScreenshotSize?.save()
-                        model.captureFixedRegion(toDesktop: true)
+                        model.captureFixedRegion(toFile: true)
                     }
                     .disabled(fixedScreenshotSize == nil || model.state.captureActive)
                     Button("保存尺寸") { fixedScreenshotSize?.save() }
@@ -745,9 +809,37 @@ struct SettingsView: View {
                     } else {
                         Button("截到剪贴板") { model.capturePointedWindow() }
                             .disabled(model.state.captureActive)
-                        Button("截到桌面") { model.capturePointedWindow(toDesktop: true) }
+                        Button("保存 PNG") { model.capturePointedWindow(toFile: true) }
                             .disabled(model.state.captureActive)
                     }
+                }
+            }
+        }
+    }
+
+    private var mediaSettings: some View {
+        section("保存位置") {
+            rows {
+                ForEach(MediaDestination.allCases) { kind in
+                    let custom = model.state.mediaFolders[kind]
+                    let folder = custom ?? kind.defaultDirectory
+                    if kind != .screenshot { Divider() }
+                    row(kind.title, (folder.path as NSString).abbreviatingWithTildeInPath) {
+                        Button("打开") { model.showMediaFolder(kind) }
+                            .accessibilityLabel("打开" + kind.title + "文件夹")
+                        Menu("更改…") {
+                            Button("选择文件夹…") { model.chooseMediaFolder(kind) }
+                            Button("恢复默认位置") { model.resetMediaFolder(kind) }.disabled(custom == nil)
+                        }.accessibilityLabel("更改" + kind.title + "文件夹")
+                        .disabled(model.state.captureActive || model.state.videoPhase.hasSession ||
+                                  model.state.videoPhase.isSelecting || model.state.audioPhase != .idle)
+                    }
+                }
+                Divider()
+                row("截图快捷键的默认操作", "适用于区域、重复选区、固定尺寸和光标下窗口。") {
+                    Picker("截图快捷键的默认操作", selection: $screenshotAction) {
+                        ForEach(ScreenshotAction.allCases) { Text($0.title).tag($0) }
+                    }.labelsHidden()
                 }
             }
         }
@@ -757,19 +849,25 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 16) {
             section("区域截图") {
                 rows {
-                    row("截图到剪贴板") {
-                        Button("框选区域…", action: model.captureRegion)
-                            .disabled(model.state.captureActive)
+                    row("截图前收起设置窗口", "用于区域、重截、长截图、延时截图和区域录屏。") {
+                        Toggle("截图前收起设置窗口", isOn: $hideSettingsForCapture)
+                            .toggleStyle(.switch).labelsHidden()
+                    }
+                    Divider()
+                    row("框选区域") {
+                        Button("截到剪贴板", action: model.captureRegion).disabled(model.state.captureActive)
+                        Button("保存 PNG", action: model.saveRegion).disabled(model.state.captureActive)
                     }
                     Divider()
                     row("上次截图选区", model.state.hasScreenshotRegion ? nil : "完成一次区域截图后可复用。") {
                         Button("重截到剪贴板") { model.captureLastRegion() }
                             .disabled(!model.state.hasScreenshotRegion || model.state.captureActive)
-                        Button("重截到桌面") { model.captureLastRegion(toDesktop: true) }
+                        Button("重截并保存") { model.captureLastRegion(toFile: true) }
                             .disabled(!model.state.hasScreenshotRegion || model.state.captureActive)
                     }
                 }
             }
+            mediaSettings
             windowScreenshotSettings
             section("滚动长截图") {
                 rows {
@@ -833,7 +931,23 @@ struct SettingsView: View {
                     }
                     if model.state.videoPhase != .unavailable {
                         Divider()
-                        row("本机 MP4 文件") {
+                        row("目标帧率", "实际帧率受设备性能和画面变化影响。") {
+                            Picker("目标帧率", selection: $recordingFPS) {
+                                ForEach(VideoPreferences.frameRates, id: \.self) { Text("\($0) fps").tag($0) }
+                            }.labelsHidden().disabled(model.state.videoPhase != .idle)
+                        }
+                        Divider()
+                        row("在视频中显示鼠标指针") {
+                            Toggle("显示鼠标指针", isOn: $recordingCursor).labelsHidden()
+                                .toggleStyle(.switch).controlSize(.small).disabled(model.state.videoPhase != .idle)
+                        }
+                        Divider()
+                        row("快捷键录屏包含系统音频", "不包含麦克风。菜单中仍可单独选择音频。") {
+                            Toggle("快捷键录屏包含系统音频", isOn: $recordingAudio).labelsHidden()
+                                .toggleStyle(.switch).controlSize(.small).disabled(model.state.videoPhase != .idle)
+                        }
+                        Divider()
+                        row("已保存的 MP4 文件") {
                             Button("在 Finder 中查看", action: model.showVideos)
                         }
                     }
@@ -895,7 +1009,7 @@ struct SettingsView: View {
             }
             section("延时截图") {
                 rows {
-                    row("5 秒后截取主屏幕", "截图将保存到桌面。") {
+                    row("5 秒后截取主屏幕", "截图将存到指定的 PNG 文件夹。") {
                         Button("开始倒计时", action: model.delayedScreenshot).disabled(model.state.captureActive)
                     }
                 }
@@ -999,6 +1113,7 @@ private extension SettingsView {
         query = ""
         destination = topic
         page = item
+        model.willShow(item)
     }
 
     var searchField: some View {
@@ -1016,6 +1131,7 @@ private extension SettingsView {
             if query.isEmpty {
                 Button("⌘F") { searching = true }
                     .keyboardShortcut("f", modifiers: .command)
+                    .accessibilityLabel("搜索功能")
                     .foregroundStyle(.secondary)
             } else {
                 Button { query = ""; searching = true } label: {
@@ -1068,6 +1184,10 @@ private extension SettingsView {
                             HStack(spacing: 10) {
                                 Image(systemName: topic.page.icon).frame(width: 22).foregroundStyle(Color.accentColor)
                                 Text(topic.title).fontWeight(.medium)
+                                if hasQuery, topic.id == topics.first?.id {
+                                    Image(systemName: "return").foregroundStyle(.secondary)
+                                        .accessibilityLabel("回车打开")
+                                }
                                 Spacer()
                                 Text(topic.page.rawValue).font(.caption).foregroundStyle(.secondary)
                             }
@@ -1102,11 +1222,43 @@ private extension SettingsView {
         }.buttonStyle(.plain)
     }
 
+    private var systemOverview: some View {
+        let state = model.state
+        return Button {
+            navigate(.battery, topic: "资源趋势")
+        } label: {
+            HStack(spacing: 14) {
+                if let percent = state.battery?.percent {
+                    Label("\(percent)%", systemImage: state.battery?.charging == true
+                          ? "battery.100percent.bolt" : "battery.\(min(4, (percent + 12) / 25) * 25)percent")
+                        .help(state.battery?.source ?? "电池")
+                        .accessibilityLabel("电量 \(percent)%")
+                }
+                Label(state.chip?.menuText ?? "温控" + state.thermal.title, systemImage: "thermometer.medium")
+                    .help(state.chip?.detail ?? state.thermal.detail)
+                if let memory = state.memory {
+                    Label("内存 \(memory.percent)%", systemImage: "memorychip")
+                        .help("\(memory.label) · 压力\(memory.pressure)")
+                }
+                Spacer(minLength: 0)
+                Label("资源趋势", systemImage: "chart.xyaxis.line")
+                    .foregroundStyle(Color.accentColor)
+            }
+            .font(.callout).monospacedDigit()
+            .padding(.vertical, 10).padding(.horizontal, 12)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 9))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("查看电池、温度和内存的趋势图")
+    }
+
     var home: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 15) {
+            systemOverview
             LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 3), spacing: 9) {
-                tile("区域截图", "viewfinder") { model.captureFromHome(ocr: false) }.disabled(model.state.captureActive)
-                tile("截图识字", "text.viewfinder") { model.captureFromHome(ocr: true) }.disabled(model.state.captureActive)
+                tile("区域截图", "viewfinder", model.captureRegion).disabled(model.state.captureActive)
+                tile("截图识字", "text.viewfinder", model.captureOCR).disabled(model.state.captureActive)
                 tile("图片标注", "pencil.tip.crop.circle", model.imageAnnotation)
                 tile("剪贴板历史", "doc.on.clipboard", model.openClipboardPanel)
                 tile("文件暂存架", "tray.full", model.openShelf)

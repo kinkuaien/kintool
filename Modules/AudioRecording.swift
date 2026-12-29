@@ -19,7 +19,6 @@ final class AudioRecording: NSObject, AVAudioRecorderDelegate {
         var canStop: Bool { self == .recording || self == .paused }
     }
 
-    private let directory = ClipboardHistory.dataDirectory.appendingPathComponent("Recordings", isDirectory: true)
     private var recorder: AVAudioRecorder?
     private(set) var phase = Phase.idle {
         didSet { if phase != oldValue { onChange?() } }
@@ -73,8 +72,7 @@ final class AudioRecording: NSObject, AVAudioRecorderDelegate {
 
     private func begin() {
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
+            let directory = try MediaDestination.audio.directory()
             let file = Self.outputURL(in: directory)
             let audio = try AVAudioRecorder(url: file, settings: Self.encodingSettings)
             audio.delegate = self
@@ -167,8 +165,7 @@ final class AudioRecording: NSObject, AVAudioRecorderDelegate {
             NSWorkspace.shared.activateFileViewerSelecting([file])
         } else {
             do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                        attributes: [.posixPermissions: 0o700])
+                let directory = try MediaDestination.audio.directory()
                 if !NSWorkspace.shared.open(directory) { message = "无法打开录音文件夹。" }
             } catch {
                 message = error.localizedDescription

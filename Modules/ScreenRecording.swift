@@ -25,7 +25,6 @@ enum VideoPhase: Equatable {
 @available(macOS 15.0, *)
 @MainActor
 final class ScreenRecording: NSObject, SCContentSharingPickerObserver, SCStreamDelegate, SCRecordingOutputDelegate {
-    private let directory = ClipboardHistory.dataDirectory.appendingPathComponent("Screen Recordings", isDirectory: true)
     private var stream: SCStream?
     private var regionPreparation: Task<Void, Never>?
     private var output: SCRecordingOutput?
@@ -116,7 +115,7 @@ final class ScreenRecording: NSObject, SCContentSharingPickerObserver, SCStreamD
             return
         }
         do {
-            try ensureDirectory()
+            let directory = try MediaDestination.video.directory()
             if !NSWorkspace.shared.open(directory) { throw Failure.openFolder }
         } catch {
             message = error.localizedDescription
@@ -129,9 +128,11 @@ final class ScreenRecording: NSObject, SCContentSharingPickerObserver, SCStreamD
         onChange?()
     }
 
-    private func ensureDirectory() throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+    var recordedDuration: String? {
+        guard phase == .recording, let seconds = output?.recordedDuration.seconds,
+              seconds.isFinite, seconds >= 0, seconds < Double(Int.max) else { return nil }
+        let time = Int(seconds)
+        return String(format: "%d:%02d", time / 60, time % 60)
     }
 
     private func closePicker() {
@@ -144,7 +145,7 @@ final class ScreenRecording: NSObject, SCContentSharingPickerObserver, SCStreamD
         guard region == nil ? phase == .selecting : phase == .starting else { return }
         if phase == .selecting { setPhase(.starting) }
         do {
-            try ensureDirectory()
+            let directory = try MediaDestination.video.directory()
             let date = Date.now.formatted(Date.ISO8601FormatStyle(timeZone: .current)
                 .year().month().day().time(includingFractionalSeconds: false))
                 .replacingOccurrences(of: ":", with: "-")
@@ -155,8 +156,8 @@ final class ScreenRecording: NSObject, SCContentSharingPickerObserver, SCStreamD
                 config.width = dimensions.width
                 config.height = dimensions.height
             }
-            config.minimumFrameInterval = CMTime(value: 1, timescale: 30)
-            config.showsCursor = true
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(VideoPreferences.frameRate))
+            config.showsCursor = VideoPreferences.showsCursor
             config.capturesAudio = systemAudio
             config.excludesCurrentProcessAudio = true
             config.captureMicrophone = false

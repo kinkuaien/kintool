@@ -29,7 +29,14 @@ final class ToolkitFinder: FIFinderSync {
     private func refreshWatchedFolders() {
         let preferences = FinderMenuPreferences.read()
         var urls = preferences.watchedFolderPaths.map { URL(fileURLWithPath: $0, isDirectory: true) }
-        // Finder only asks for a menu inside a monitored directory. Root covers every volume.
+        // Finder treats other mounted volumes as separate roots.
+        if preferences.localVolumes {
+            let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsLocalKey],
+                                                                 options: .skipHiddenVolumes) ?? []
+            urls += volumes.filter {
+                $0.path.hasPrefix("/Volumes/") && (try? $0.resourceValues(forKeys: [.volumeIsLocalKey]).volumeIsLocal) == true
+            }
+        }
         urls.append(URL(fileURLWithPath: "/", isDirectory: true))
         if let path = getpwuid(getuid())?.pointee.pw_dir {
             let home = URL(fileURLWithPath: String(cString: path), isDirectory: true)
@@ -41,10 +48,6 @@ final class ToolkitFinder: FIFinderSync {
         let controller = FIFinderSyncController.default()
         controller.directoryURLs = Set(urls)
         log.notice("Updated Finder monitoring roots (\(urls.count, privacy: .public))")
-    }
-
-    override func beginObservingDirectory(at url: URL) {
-        log.notice("Finder started observing a directory")
     }
 
     override func menu(for kind: FIMenuKind) -> NSMenu? {
@@ -73,14 +76,26 @@ final class ToolkitFinder: FIFinderSync {
             ).filter(preferences.shows), sizeURLs: files)
         case .contextualMenuForContainer:
             let files = Self.actionFiles(selection: [], target: location, inContainer: true)
+            let showSize = preferences.backgroundSize && Self.mayMeasureBackground(location)
             menu = Self.makeMenu(target: self, commands: FinderCommand.actions(
-                selectionCount: 0, isArchive: false, isFolderBackground: true).filter(preferences.shows),
+                selectionCount: 0, isArchive: false, isFolderBackground: true).filter {
+                    preferences.shows($0) && ($0 != .showSize || showSize)
+                },
                 folderBackground: true, sizeURLs: files)
         default:
             return nil
         }
-        log.notice("Built Finder menu (\(menu.items.count, privacy: .public) items)")
-        return menu
+        if !menu.items.contains(where: { ($0.representedObject as? String) == FinderCommand.showSize.rawValue }) {
+            MenuSizeLine.cancelActive()
+        }
+        return menu.items.isEmpty ? nil : menu
+    }
+
+    static func mayMeasureBackground(_ folder: URL?) -> Bool {
+        guard let folder, folder.isFileURL else { return false }
+        let path = folder.standardizedFileURL.path
+        guard path != "/", path != "/Volumes", path != "/System/Volumes/Data" else { return false }
+        return !(path.hasPrefix("/Volumes/") && folder.pathComponents.count == 3)
     }
 
     static func makeMenu(target: AnyObject, commands: [FinderCommand], folderBackground: Bool = false,
@@ -246,6 +261,17 @@ final class ToolkitFinder: FIFinderSync {
 
 private final class MenuSizeLine {
     private static var active: MenuSizeLine?
+    private static let workers: OperationQueue = {
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 2
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
+
+    static func cancelActive() {
+        active?.cancel()
+        active = nil
+    }
     private let urls: [URL]
     private let lock = NSLock()
     private var snapshot = MeasuredSize()
@@ -256,7 +282,11 @@ private final class MenuSizeLine {
     private init(urls: [URL]) { self.urls = urls }
 
     static func attach(_ item: NSMenuItem, urls: [URL]) {
-        guard !urls.isEmpty else { return }
+        guard !urls.isEmpty else {
+            cancelActive()
+            item.title = "kintool · 大小 暂不可用"
+            return
+        }
         if let current = active, current.urls == urls {
             current.item = item
             current.render()
@@ -269,8 +299,9 @@ private final class MenuSizeLine {
         line.start()
         // Finder may copy the title when this callback returns. Bound all I/O,
         // including file metadata and cache validation, to a short initial wait.
-        _ = line.done.wait(timeout: .now() + .milliseconds(35))
+        let completed = line.done.wait(timeout: .now() + .milliseconds(35)) == .success
         line.render()
+        if completed { active = nil }
     }
 
     private let done = DispatchSemaphore(value: 0)
@@ -286,8 +317,8 @@ private final class MenuSizeLine {
     }
 
     private func start() {
-        DispatchQueue.global(qos: .userInitiated).async { [self] in
-            var last = Date.distantPast
+        Self.workers.addOperation { [self] in
+            var last = Date()
             let measured = FileSizeReport.measureAll(urls, shouldCancel: { self.isCancelled() }) { running in
                 self.lock.lock()
                 self.snapshot = running

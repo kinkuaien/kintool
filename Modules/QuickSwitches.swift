@@ -4,7 +4,7 @@ import Carbon
 import IOKit.pwr_mgt
 
 @MainActor
-final class QuickSwitches: NSObject {
+final class QuickSwitches: NSObject, NSMenuDelegate {
     private var systemSleep: IOPMAssertionID?
     private var displaySleep: IOPMAssertionID?
     private var awakeTimer: Timer?
@@ -14,9 +14,11 @@ final class QuickSwitches: NSObject {
     private let resolution = DisplayResolution()
     private var micRestore: (control: MicrophoneControl, value: UInt32)?
 
-    func populate(_ menu: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
         menu.autoenablesItems = false
         let focus = FocusStatus.read()
+        let microphone = microphoneStatus
         for (title, selector, state) in [
             ("防止系统闲置睡眠", #selector(toggleSystem), systemSleep != nil),
             ("保持屏幕常亮", #selector(toggleDisplay), displaySleep != nil),
@@ -39,7 +41,7 @@ final class QuickSwitches: NSObject {
             ("切换显示分辨率…", #selector(chooseResolution), false),
             ("切换 Finder 隐藏文件", #selector(toggleHiddenFiles), false),
             (windowsHidden ? "恢复隐藏的窗口" : "隐藏其他应用窗口", #selector(toggleWindows), windowsHidden),
-            ("麦克风静音", #selector(toggleMute), microphoneMuted),
+            ("麦克风静音", #selector(toggleMute), microphone.muted),
             ("清空系统剪贴板…", #selector(clearClipboard), false),
             ("推出外接磁盘…", #selector(ejectDisk), false),
             ("连接蓝牙耳机…", #selector(openHeadphones), false),
@@ -50,7 +52,7 @@ final class QuickSwitches: NSObject {
             let item = NSMenuItem(title: title, action: selector, keyEquivalent: "")
             item.target = self
             item.state = state ? .on : .off
-            if selector == #selector(toggleMute) { item.isEnabled = microphoneAvailable }
+            if selector == #selector(toggleMute) { item.isEnabled = microphone.available }
             menu.addItem(item)
         }
         let duration = NSMenu(title: "限时保持唤醒")
@@ -221,13 +223,12 @@ final class QuickSwitches: NSObject {
         hiddenApps.removeAll()
     }
 
-    var microphoneAvailable: Bool { MicrophoneControl.current() != nil || micRestore != nil }
-    var microphoneMuted: Bool {
-        guard let control = MicrophoneControl.current() else { return micRestore != nil }
-        return control.value() == control.mutedValue
+    var microphoneStatus: (available: Bool, muted: Bool) {
+        guard let control = MicrophoneControl.current() else { return (micRestore != nil, micRestore != nil) }
+        return (true, control.value() == control.mutedValue)
     }
 
-    @objc func toggleMute() { setMicrophoneMuted(!microphoneMuted) }
+    @objc func toggleMute() { setMicrophoneMuted(!microphoneStatus.muted) }
 
     func setMicrophoneMuted(_ enabled: Bool) {
         if let restore = micRestore {

@@ -2,10 +2,13 @@ import AppKit
 import ImageIO
 
 struct ClipboardHistory: Codable {
-    struct Entry: Codable {
+    struct Entry: Codable, Sendable {
         let id: UUID
         let representations: [String: Data]
         var group: String? = nil
+        // Optional for compatibility with history files saved before 0.10.
+        var pinned: Bool?
+        var isPinned: Bool { pinned == true }
 
         private static let imageTypes = ["public.png", "public.tiff", "public.jpeg", "com.compuserve.gif",
                                          "public.heic", "org.webmproject.webp"]
@@ -18,14 +21,19 @@ struct ClipboardHistory: Codable {
         ]
         private static let maxBytes = 24 * 1024 * 1024
 
-        init?(board: NSPasteboard) {
+        init?(board: NSPasteboard, includeImages: Bool = true, excludedApps: Set<String> = []) {
             let change = board.changeCount
             guard let types = board.types, let items = board.pasteboardItems, items.count == 1,
                   Self.excludedTypes.isDisjoint(with: (types + items[0].types).map(\.rawValue)) else { return nil }
 
+            let typesOnItem = Set(items[0].types.map(\.rawValue))
+            guard includeImages || typesOnItem.isDisjoint(with: Self.imageTypes) else { return nil }
+            let source = NSPasteboard.PasteboardType("org.nspasteboard.source")
+            if !excludedApps.isEmpty, typesOnItem.contains(source.rawValue),
+               let identifier = items[0].string(forType: source), excludedApps.contains(identifier) { return nil }
             var values: [String: Data] = [:]
             var remaining = Self.maxBytes
-            for type in Self.supportedTypes {
+            for type in Self.supportedTypes where typesOnItem.contains(type) {
                 guard let value = items[0].data(forType: .init(type)), !value.isEmpty,
                       value.count <= remaining else { continue }
                 values[type] = value
@@ -55,26 +63,34 @@ struct ClipboardHistory: Codable {
             representations[NSPasteboard.PasteboardType.string.rawValue].flatMap { String(data: $0, encoding: .utf8) }
         }
 
-        var canPasteAsPlainText: Bool { plainText?.isEmpty == false || representations["public.rtf"] != nil }
+        var searchBytes: Int { representations["public.utf8-plain-text"]?.count ?? 0 }
+
+        var canPasteAsPlainText: Bool { representations["public.utf8-plain-text"] != nil || representations["public.rtf"] != nil }
 
         var plainTextForPaste: String? { PlainTextPasteboard.extractText(plainText, rtf: representations["public.rtf"]) }
 
         var kind: String {
-            if plainText != nil { return "文本" }
+            if representations["public.utf8-plain-text"] != nil { return "文本" }
             return Self.imageTypes.contains { representations[$0] != nil } ? "图片" : "富文本"
         }
 
         func matches(_ query: String) -> Bool {
             let query = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            return query.isEmpty || [plainText, group, kind].compactMap { $0 }.contains {
-                $0.localizedStandardContains(query)
+            if query.isEmpty { return true }
+            let metadata = [group, kind, isPinned ? "置顶" : nil].compactMap { $0 }
+            let terms = query.split(whereSeparator: \.isWhitespace).map(String.init).filter { term in
+                !metadata.contains { $0.localizedStandardContains(term) }
             }
+            guard !terms.isEmpty else { return true }
+            guard let text = plainText else { return false }
+            return terms.allSatisfy { text.localizedStandardContains($0) }
         }
 
         var title: String {
-            if let value = plainText {
-                let preview = value.prefix(60).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-                return preview.isEmpty ? "空白文本" : preview + (value.count > 60 ? "…" : "")
+            if let data = representations["public.utf8-plain-text"] {
+                let prefix = String(decoding: data.prefix(1024), as: UTF8.self)
+                let preview = prefix.prefix(60).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                return preview.isEmpty ? "空白文本" : preview + (data.count > 1024 || prefix.count > 60 ? "…" : "")
             }
             return kind
         }
@@ -98,6 +114,22 @@ struct ClipboardHistory: Codable {
     var entries: [Entry] = []
     var stack: [UUID] = []
 
+    var displayEntries: [Entry] { entries.filter(\.isPinned) + entries.filter { !$0.isPinned } }
+    var ordinaryCount: Int { entries.filter { canEvict($0) }.count }
+
+    private func canEvict(_ entry: Entry) -> Bool {
+        !entry.isPinned && entry.group == nil && !stack.contains(entry.id)
+    }
+
+    mutating func togglePin(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].pinned = entries[index].isPinned ? nil : true
+    }
+
+    mutating func removeOrdinary() {
+        entries = entries.filter { !canEvict($0) }
+    }
+
     @discardableResult
     mutating func record(_ entry: Entry, collecting: Bool = false) -> Bool {
         let collect = collecting && stack.count < Self.maxStack
@@ -108,12 +140,17 @@ struct ClipboardHistory: Codable {
             entries.insert(existing, at: 0)
             id = existing.id
         } else {
+            // Only admit a new record if it can fit without evicting a pin,
+            // group or queued entry. Failed inserts leave the history intact.
+            let protected = entries.filter { !canEvict($0) }
+            guard protected.count < Self.maxEntries,
+                  protected.reduce(entry.byteCount, { $0 + $1.byteCount }) <= Self.maxBytes else { return false }
             entries.insert(entry, at: 0)
             id = entry.id
         }
         var total = entries.reduce(0) { $0 + $1.byteCount }
         while entries.count > Self.maxEntries || total > Self.maxBytes {
-            guard let index = entries.lastIndex(where: { $0.group == nil && !stack.contains($0.id) }) else { break }
+            guard let index = entries.lastIndex(where: canEvict) else { break }
             total -= entries.remove(at: index).byteCount
         }
         guard entries.contains(where: { $0.id == id }) else { return false }
@@ -148,6 +185,7 @@ struct ClipboardHistory: Codable {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         try encoder.encode(self).write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 
     static var dataDirectory: URL {
